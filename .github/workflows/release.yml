@@ -1,0 +1,428 @@
+# Build and publish cross-platform texcache-convert archives on version tags.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run SemVer tag (vX.Y.Z or vX.Y.Z-suffix); creates a draft release without tagging'
+        required: true
+        default: v0.0.0-dryrun
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: validate release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      draft: ${{ steps.version.outputs.draft }}
+    steps:
+      - name: Validate release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            version="$REF_NAME"
+            draft=false
+          else
+            version="${INPUT_VERSION:-v0.0.0-dryrun}"
+            draft=true
+          fi
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '$version' (expected vX.Y.Z or vX.Y.Z-suffix)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          echo "Building $version of $GITHUB_SHA (draft: $draft)" >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux:
+    name: build texcache-convert (Linux x64)
+    needs: [version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify synced core digests
+        run: bash scripts/sync-core.sh --check
+
+      - name: Configure, build, and test texcache-convert
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(nproc)"
+          ctest --test-dir build --output-on-failure
+          test -x build/texcache-convert
+          usage=$(./build/texcache-convert 2>&1 || true)
+          grep -q "texcache-convert" <<< "$usage"
+
+      - name: Package Linux archive
+        run: |
+          mkdir -p dist-linux stage-linux
+          cp -p build/texcache-convert stage-linux/
+          cp README.txt stage-linux/
+          tar -czf "dist-linux/texcache-convert-${VERSION}-linux-x64.tar.gz" -C stage-linux texcache-convert README.txt
+          test -s "dist-linux/texcache-convert-${VERSION}-linux-x64.tar.gz"
+          tar -tzf "dist-linux/texcache-convert-${VERSION}-linux-x64.tar.gz"
+          ls -lh dist-linux
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: texcache-linux
+          path: dist-linux
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: build texcache-convert (macOS arm64)
+    needs: [version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure and build texcache-convert for macOS arm64
+        run: |
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$tmpdir/zig.tar.xz" \
+            "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $tmpdir/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$tmpdir/zig.tar.xz" -C "$tmpdir"
+          zig_bin="$tmpdir/zig-x86_64-linux-0.17.1/zig"
+
+          cat > "$tmpdir/zig-cxx" <<EOF
+          #!/usr/bin/env bash
+          exec "$zig_bin" c++ -target aarch64-macos "\$@"
+          EOF
+          cat > "$tmpdir/zig-ar" <<EOF
+          #!/usr/bin/env bash
+          exec "$zig_bin" ar "\$@"
+          EOF
+          cat > "$tmpdir/zig-ranlib" <<EOF
+          #!/usr/bin/env bash
+          exec "$zig_bin" ranlib "\$@"
+          EOF
+          chmod +x "$tmpdir/zig-cxx" "$tmpdir/zig-ar" "$tmpdir/zig-ranlib"
+
+          cmake -S . -B build \
+            -DCMAKE_SYSTEM_NAME=Darwin \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DCMAKE_CXX_COMPILER="$tmpdir/zig-cxx" \
+            -DCMAKE_AR="$tmpdir/zig-ar" \
+            -DCMAKE_RANLIB="$tmpdir/zig-ranlib" \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+          cmake --build build --target texcache-convert -j "$(nproc)"
+          test -x build/texcache-convert
+          bin_info=$(file build/texcache-convert)
+          echo "$bin_info"
+          grep -q "Mach-O 64-bit" <<< "$bin_info"
+          grep -q "arm64" <<< "$bin_info"
+
+      - name: Package macOS archive
+        run: |
+          mkdir -p dist-macos stage-macos
+          cp -p build/texcache-convert stage-macos/
+          cp README.txt stage-macos/
+          tar -czf "dist-macos/texcache-convert-${VERSION}-macos-arm64.tar.gz" -C stage-macos texcache-convert README.txt
+          test -s "dist-macos/texcache-convert-${VERSION}-macos-arm64.tar.gz"
+          tar -tzf "dist-macos/texcache-convert-${VERSION}-macos-arm64.tar.gz"
+          ls -lh dist-macos
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: texcache-macos
+          path: dist-macos
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: build texcache-convert (Windows x64)
+    needs: [version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure and build texcache-convert for Windows x64
+        run: |
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$tmpdir/zig.tar.xz" \
+            "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $tmpdir/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$tmpdir/zig.tar.xz" -C "$tmpdir"
+          zig_bin="$tmpdir/zig-x86_64-linux-0.17.1/zig"
+
+          cat > "$tmpdir/zig-cxx" <<EOF
+          #!/usr/bin/env bash
+          exec "$zig_bin" c++ -target x86_64-windows-gnu "\$@"
+          EOF
+          cat > "$tmpdir/zig-ar" <<EOF
+          #!/usr/bin/env bash
+          exec "$zig_bin" ar "\$@"
+          EOF
+          cat > "$tmpdir/zig-ranlib" <<EOF
+          #!/usr/bin/env bash
+          exec "$zig_bin" ranlib "\$@"
+          EOF
+          chmod +x "$tmpdir/zig-cxx" "$tmpdir/zig-ar" "$tmpdir/zig-ranlib"
+
+          cmake -S . -B build \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=AMD64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DCMAKE_CXX_COMPILER="$tmpdir/zig-cxx" \
+            -DCMAKE_AR="$tmpdir/zig-ar" \
+            -DCMAKE_RANLIB="$tmpdir/zig-ranlib" \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+          cmake --build build --target texcache-convert -j "$(nproc)"
+          test -s build/texcache-convert.exe
+          bin_info=$(file build/texcache-convert.exe)
+          echo "$bin_info"
+          grep -q "PE32+ executable" <<< "$bin_info"
+          grep -q "x86-64" <<< "$bin_info"
+          dlls=$(objdump -p build/texcache-convert.exe | grep "DLL Name:" || true)
+          echo "$dlls"
+          ! grep -Eiq "libstdc\+\+|libgcc|winpthread|libc\+\+" <<< "$dlls"
+
+      - name: Package Windows archive
+        run: |
+          mkdir -p dist-windows
+          archive="dist-windows/texcache-convert-${VERSION}-windows-x64.zip"
+          zip -j "$archive" build/texcache-convert.exe README.txt
+          test -s "$archive"
+          unzip -l "$archive"
+          ls -lh dist-windows
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: texcache-windows
+          path: dist-windows
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish release
+    needs: [version, build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      DRAFT: ${{ needs.version.outputs.draft }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: texcache-linux
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: texcache-macos
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: texcache-windows
+          path: dist
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          assets=(
+            "texcache-convert-${VERSION}-windows-x64.zip"
+            "texcache-convert-${VERSION}-macos-arm64.tar.gz"
+            "texcache-convert-${VERSION}-linux-x64.tar.gz"
+          )
+          for asset in "${assets[@]}"; do
+            test -s "dist/${asset}"
+          done
+          (
+            cd dist
+            sha256sum "${assets[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+          {
+            echo '| Asset | Bytes |'
+            echo '| --- | --- |'
+            (cd dist && stat -c '| `%n` | %s |' "${assets[@]}" SHA256SUMS)
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate release notes
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          version = os.environ["VERSION"]
+          draft = os.environ["DRAFT"] == "true"
+          repo = os.environ["REPO"]
+          sha = os.environ["GITHUB_SHA"]
+          out_path = os.path.join(os.environ["RUNNER_TEMP"], "notes.md")
+
+          def git(*args):
+              return subprocess.run(
+                  ["git", *args], check=True, capture_output=True, text=True
+              ).stdout.strip()
+
+          prev = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", f"{sha}^"],
+              capture_output=True,
+              text=True,
+          ).stdout.strip()
+
+          win_name = f"texcache-convert-{version}-windows-x64.zip"
+          mac_name = f"texcache-convert-{version}-macos-arm64.tar.gz"
+          lin_name = f"texcache-convert-{version}-linux-x64.tar.gz"
+
+          lines = []
+          if not prev:
+              lines.extend([
+                  f"Initial standalone release (`{version}`) of the offline texture cache converter (`textures.cache`) for [gta-sa-3ds](https://github.com/haritos90/gta-sa-3ds).",
+                  "",
+                  "## Highlights",
+                  "",
+                  "- Converts a verified PC US 1.0 _Grand Theft Auto: San Andreas_ installation into `textures.cache` (`3,654` texture dictionaries / `32,431` textures, `698.96 MiB`) in minutes instead of ~8.4–14 hours on New Nintendo 3DS hardware.",
+                  "- Uses the exact shared `rg_etc1` (`medium`) ETC1/ETC1A4 encoder synced from `haritos90/gta-sa-3ds` for byte-identical payloads.",
+                  "- Built-in interactive terminal wizard with Windows Registry (Steam, Rockstar Games Launcher, Retail), common folder, and removable 3DS SD card auto-detection, PC 1.0 hash verification, drag-and-drop path input, and live progress bar with ETA.",
+                  "- Copy the generated `textures.cache` to `sdmc:/3ds/gtasa/texcache/textures.cache` on the New Nintendo 3DS SD card.",
+                  "",
+              ])
+          else:
+              raw = git("log", "--first-parent", "--format=%h%x00%s", f"{prev}..{sha}")
+              groups = {
+                  "Features": [],
+                  "Performance": [],
+                  "Fixes": [],
+                  "Other": [],
+              }
+              cc_re = re.compile(r"^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+              for entry in raw.splitlines():
+                  if not entry:
+                      continue
+                  short_sha, subject = entry.split("\0", 1)
+                  match = cc_re.match(subject)
+                  if match:
+                      kind, scope, _, summary = match.groups()
+                      if kind == "chore" and scope == "release":
+                          continue
+                      bullet = f"- {scope}: {summary} (`{short_sha}`)" if scope else f"- {summary} (`{short_sha}`)"
+                      if kind == "feat":
+                          groups["Features"].append(bullet)
+                      elif kind == "perf":
+                          groups["Performance"].append(bullet)
+                      elif kind == "fix":
+                          groups["Fixes"].append(bullet)
+                      else:
+                          groups["Other"].append(bullet)
+                  else:
+                      groups["Other"].append(f"- {subject} (`{short_sha}`)")
+
+              lines.extend([f"Changes since `{prev}`.", ""])
+              for heading in ("Features", "Performance", "Fixes", "Other"):
+                  if groups[heading]:
+                      lines.extend([f"## {heading}", ""] + groups[heading] + [""])
+
+          lines.extend([
+              "## Release Assets",
+              "",
+              "| File | Description |",
+              "| --- | --- |",
+              f"| `{win_name}` | Prebuilt Windows (64-bit x64) `texcache-convert.exe` and `README.txt` (extract archive before double-clicking). |",
+              f"| `{mac_name}` | Prebuilt macOS (Apple Silicon `arm64`, M1–M4) `texcache-convert` and `README.txt`. |",
+              f"| `{lin_name}` | Prebuilt Linux (64-bit x64) `texcache-convert` and `README.txt`. |",
+              "| `SHA256SUMS` | SHA-256 checksums for all release archives. |",
+              "",
+          ])
+
+          if prev:
+              target_ref = sha[:9] if draft else version
+              lines.append(f"Full diff: https://github.com/{repo}/compare/{prev}...{target_ref}")
+
+          sums_path = os.path.join("dist", "SHA256SUMS")
+          with open(sums_path, "r", encoding="utf-8") as f:
+              sums_text = f.read().strip()
+          if sums_text:
+              lines.extend(["", "### SHA-256 Checksums", "", "```text", sums_text, "```"])
+
+          notes = "\n".join(lines) + "\n"
+          with open(out_path, "w", encoding="utf-8") as f:
+              f.write(notes)
+          PY
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        run: |
+          flags=()
+          if [ "$DRAFT" = "true" ]; then
+            flags+=(--draft --target "${{ github.sha }}")
+          else
+            flags+=(--verify-tag)
+          fi
+          case "$VERSION" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$VERSION" \
+            "dist/texcache-convert-${VERSION}-windows-x64.zip" \
+            "dist/texcache-convert-${VERSION}-macos-arm64.tar.gz" \
+            "dist/texcache-convert-${VERSION}-linux-x64.tar.gz" \
+            "dist/SHA256SUMS" \
+            --repo "${{ github.repository }}" \
+            --title "$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${flags[@]}"
+          gh release view "$VERSION" \
+            --repo "${{ github.repository }}" \
+            --json url,isDraft,isPrerelease,assets \
+            -q '"\(.url) draft=\(.isDraft) prerelease=\(.isPrerelease)\n" + ([.assets[] | "\(.name) \(.size)"] | join("\n"))'

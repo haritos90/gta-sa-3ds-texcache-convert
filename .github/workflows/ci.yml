@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-test:
+    name: build and test (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify synced core digests
+        run: bash scripts/sync-core.sh --check
+
+      - name: Configure and build Release
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(nproc)"
+
+      - name: Run unit test suite
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run non-TTY usage smoke test
+        run: |
+          test -x build/texcache-convert
+          usage=$(./build/texcache-convert 2>&1 || true)
+          grep -q "texcache-convert" <<< "$usage"
