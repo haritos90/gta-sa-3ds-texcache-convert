@@ -29,10 +29,23 @@ constexpr uint8_t VIF_FMT_FLOAT4 = 0xC;
 constexpr uint8_t VIF_FMT_SHORT4 = 0xD;
 constexpr uint8_t VIF_FMT_BYTE4 = 0xE;
 
+constexpr uint32_t DMA_REFE = 0;
+constexpr uint32_t DMA_CNT = 1;
+constexpr uint32_t DMA_REF = 3;
+constexpr uint32_t DMA_REFS = 4;
+constexpr uint32_t DMA_RET = 6;
+constexpr uint32_t DMA_END = 7;
+
 constexpr uint8_t VIF_SET_COUNT = 0x04;
+constexpr uint8_t VIF_MSCAL = 0x14;
+constexpr uint8_t VIF_MSCALF = 0x15;
+constexpr uint8_t VIF_MSCNT = 0x17;
 constexpr uint8_t VIF_MASK = 0x20;
 constexpr uint8_t VIF_ROW = 0x30;
 constexpr uint8_t VIF_COLUMN = 0x31;
+constexpr uint8_t VIF_MPG = 0x4A;
+constexpr uint8_t VIF_DIRECT = 0x50;
+constexpr uint8_t VIF_DIRECTHL = 0x51;
 
 constexpr int SLOT_POSITION = 0;
 constexpr int SLOT_TEXCOORD = 1;
@@ -167,9 +180,6 @@ bool IsPlainVifCommand(uint8_t command)
         case 0x10:
         case 0x11:
         case 0x13:
-        case 0x14:
-        case 0x15:
-        case 0x17:
             return true;
         default:
             return false;
@@ -226,8 +236,50 @@ bool ParseMeshBatches(const uint8_t *data, size_t dataSize, std::vector<Batch> *
     batches->clear();
     std::array<SlotRef, 16> slots{};
     int lastSlot = -1;
+    int32_t pendingCount = -1;
 
-    auto runCommands = [&](size_t offset, size_t end) -> bool {
+    auto hasAnySlot = [&]() -> bool {
+        for (const SlotRef &slot : slots) {
+            if (slot.present)
+                return true;
+        }
+        return false;
+    };
+
+    auto commitSetCount = [&](uint16_t immediate) -> bool {
+        if (hasAnySlot()) {
+            Batch batch;
+            if (!ValidateBatch(dataSize, immediate, slots, &batch, error))
+                return false;
+            batches->push_back(batch);
+            slots = {};
+            lastSlot = -1;
+            pendingCount = -1;
+        } else {
+            pendingCount = static_cast<int32_t>(immediate);
+        }
+        return true;
+    };
+
+    auto commitVuRun = [&]() -> bool {
+        if (!hasAnySlot())
+            return true;
+        if (pendingCount < 0) {
+            SetError(error, "VU program start without a vertex count");
+            return false;
+        }
+        Batch batch;
+        if (!ValidateBatch(dataSize, static_cast<uint16_t>(pendingCount), slots, &batch, error))
+            return false;
+        batches->push_back(batch);
+        slots = {};
+        lastSlot = -1;
+        pendingCount = -1;
+        return true;
+    };
+
+    auto runCommands = [&](size_t offset, size_t end, bool inTag, bool *deferredSetCount,
+                           uint16_t *deferredCount, bool *deferredRun) -> bool {
         while (offset + 4 <= end) {
             const uint32_t word = ReadU32LE(data + offset);
             offset += 4;
@@ -245,19 +297,54 @@ bool ParseMeshBatches(const uint8_t *data, size_t dataSize, std::vector<Batch> *
                 const uint16_t actualCount = number != 0 ? number : 256;
                 lastSlot = immediate & 0x0F;
                 slots[lastSlot] = SlotRef{true, kind, actualCount, offset};
-                const size_t payload = (static_cast<size_t>(actualCount) * parts * compBytes + 3) & ~size_t(3);
-                offset += payload;
+                const size_t payload =
+                    (static_cast<size_t>(actualCount) * parts * compBytes + 3) & ~size_t(3);
+                if (!inTag) {
+                    if (payload > end - offset) {
+                        SetError(error, "VIF unpack payload extends past its packet");
+                        return false;
+                    }
+                    offset += payload;
+                }
             } else if (command == VIF_SET_COUNT) {
-                Batch batch;
-                if (!ValidateBatch(dataSize, immediate, slots, &batch, error))
+                if (inTag && lastSlot >= 0) {
+                    *deferredSetCount = true;
+                    *deferredCount = immediate;
+                } else if (!commitSetCount(immediate)) {
                     return false;
-                batches->push_back(batch);
-                slots = {};
-                lastSlot = -1;
+                }
+            } else if (command == VIF_MSCAL || command == VIF_MSCALF || command == VIF_MSCNT) {
+                if (inTag && lastSlot >= 0) {
+                    *deferredRun = true;
+                } else if (!commitVuRun()) {
+                    return false;
+                }
             } else if (command == VIF_MASK) {
+                if (4u > end - offset) {
+                    SetError(error, "truncated VIF STMASK operand");
+                    return false;
+                }
                 offset += 4;
             } else if (command == VIF_ROW || command == VIF_COLUMN) {
+                if (16u > end - offset) {
+                    SetError(error, "truncated VIF STROW/STCOL operand");
+                    return false;
+                }
                 offset += 16;
+            } else if (command == VIF_MPG) {
+                const size_t skip = static_cast<size_t>(number != 0 ? number : 256u) * 8u;
+                if (skip > end - offset) {
+                    SetError(error, "truncated VIF MPG payload");
+                    return false;
+                }
+                offset += skip;
+            } else if (command == VIF_DIRECT || command == VIF_DIRECTHL) {
+                const size_t skip = static_cast<size_t>(immediate != 0 ? immediate : 65536u) * 16u;
+                if (skip > end - offset) {
+                    SetError(error, "truncated VIF DIRECT payload");
+                    return false;
+                }
+                offset += skip;
             } else if (!IsPlainVifCommand(command)) {
                 SetError(error, "unknown VIF command " + HexFormat(command));
                 return false;
@@ -273,27 +360,74 @@ bool ParseMeshBatches(const uint8_t *data, size_t dataSize, std::vector<Batch> *
         const uint32_t quads = tag & 0xFFFFu;
         const uint32_t kind = (tag >> 28) & 7u;
 
-        // Run the two VIF words embedded in the upper half of the DMA tag.
-        if (!runCommands(position + 8, position + 16))
-            return false;
-
-        if (kind == 3) {
-            if (lastSlot < 0) {
-                SetError(error, "data reference without an unpack command");
+        if (kind == DMA_REF || kind == DMA_REFS || kind == DMA_REFE) {
+            // Reset lastSlot per reference tag so earlier unpacks cannot mask a missing one.
+            lastSlot = -1;
+            bool deferredSetCount = false;
+            uint16_t deferredCount = 0;
+            bool deferredRun = false;
+            if (!runCommands(position + 8, position + 16, true, &deferredSetCount, &deferredCount,
+                             &deferredRun)) {
                 return false;
             }
-            slots[lastSlot].offset = static_cast<uint64_t>(address) * 16u;
+            const uint64_t refStart = static_cast<uint64_t>(address) * 16u;
+            const uint64_t refBytes = static_cast<uint64_t>(quads) * 16u;
+            if (lastSlot >= 0) {
+                if (refStart > dataSize || refBytes > dataSize - refStart) {
+                    SetError(error, "DMA reference extends past the mesh");
+                    return false;
+                }
+                uint8_t parts = 0;
+                uint8_t compBytes = 0;
+                VifFormatInfo(slots[lastSlot].kind, &parts, &compBytes);
+                const uint64_t unpackPayload =
+                    (static_cast<uint64_t>(slots[lastSlot].number) * parts * compBytes + 3u) &
+                    ~uint64_t(3u);
+                if (unpackPayload > refBytes) {
+                    SetError(error, "DMA reference is shorter than its unpack command");
+                    return false;
+                }
+                slots[lastSlot].offset = refStart;
+                // Commit tag-header batch triggers only after the referenced offset is resolved.
+                if (deferredSetCount && !commitSetCount(deferredCount))
+                    return false;
+                if (deferredRun && !commitVuRun())
+                    return false;
+            } else if (kind == DMA_REF || kind == DMA_REFS) {
+                SetError(error, "data reference without an unpack command");
+                return false;
+            } else if (quads > 0) {
+                if (refStart > dataSize || refBytes > dataSize - refStart) {
+                    SetError(error, "DMA reference extends past the mesh");
+                    return false;
+                }
+                bool unusedSet = false;
+                uint16_t unusedCount = 0;
+                bool unusedRun = false;
+                if (!runCommands(static_cast<size_t>(refStart),
+                                 static_cast<size_t>(refStart + refBytes), false, &unusedSet,
+                                 &unusedCount, &unusedRun)) {
+                    return false;
+                }
+            }
             position += 16;
-        } else if (kind == 1 || kind == 6 || kind == 7) {
-            const uint64_t bodyBytes = static_cast<uint64_t>(quads) * 16;
+            if (kind == DMA_REFE)
+                break;
+        } else if (kind == DMA_CNT || kind == DMA_RET || kind == DMA_END) {
+            const uint64_t bodyBytes = static_cast<uint64_t>(quads) * 16u;
             if (bodyBytes > dataSize - (position + 16)) {
                 SetError(error, "vertex data lies outside the mesh");
                 return false;
             }
-            if (!runCommands(position + 16, position + 16 + static_cast<size_t>(bodyBytes)))
+            bool unusedSet = false;
+            uint16_t unusedCount = 0;
+            bool unusedRun = false;
+            if (!runCommands(position + 8, position + 16 + static_cast<size_t>(bodyBytes), false,
+                             &unusedSet, &unusedCount, &unusedRun)) {
                 return false;
+            }
             position += 16 + static_cast<size_t>(bodyBytes);
-            if (kind != 1)
+            if (kind != DMA_CNT)
                 break;
         } else {
             SetError(error, "unknown DMA tag " + HexFormat(tag));
@@ -702,7 +836,8 @@ private:
     std::vector<Triangle> triangles_;
 };
 
-void WeightsAndBones(const uint32_t rawBits[4], uint8_t bonesOut[4], float weightsOut[4])
+bool WeightsAndBones(const uint32_t rawBits[4], uint8_t bonesOut[4], float weightsOut[4],
+                     std::string *error)
 {
     double weights[4] = {0.0, 0.0, 0.0, 0.0};
     int bones[4] = {0, 0, 0, 0};
@@ -711,7 +846,16 @@ void WeightsAndBones(const uint32_t rawBits[4], uint8_t bonesOut[4], float weigh
     // Decode bone indices stored in the low ten mantissa bits of each float.
     for (int i = 0; i < 4; ++i) {
         const uint32_t bits = rawBits[i];
+        const float rawWeight = BitsToFloat(bits);
+        if (!std::isfinite(rawWeight)) {
+            SetError(error, "a skinned vertex has a non-finite weight");
+            return false;
+        }
         const double weight = static_cast<double>(BitsToFloat(bits & ~0x3FFu));
+        if (!std::isfinite(weight)) {
+            SetError(error, "a skinned vertex has a non-finite decoded weight");
+            return false;
+        }
         const int bone = static_cast<int>((bits & 0x3FFu) / 4u) - 1;
         if (weight > 0.0 && bone >= 0) {
             weights[count] = weight;
@@ -723,17 +867,22 @@ void WeightsAndBones(const uint32_t rawBits[4], uint8_t bonesOut[4], float weigh
     double total = 0.0;
     for (int i = 0; i < count; ++i)
         total += weights[i];
+    if (!std::isfinite(total)) {
+        SetError(error, "a skinned vertex has a non-finite weight total");
+        return false;
+    }
     if (total == 0.0) {
         bonesOut[0] = bonesOut[1] = bonesOut[2] = bonesOut[3] = 0;
         weightsOut[0] = 1.0f;
         weightsOut[1] = weightsOut[2] = weightsOut[3] = 0.0f;
-        return;
+        return true;
     }
 
     for (int i = 0; i < 4; ++i) {
         bonesOut[i] = static_cast<uint8_t>(i < count ? bones[i] : 0);
         weightsOut[i] = static_cast<float>(i < count ? (weights[i] / total) : 0.0);
     }
+    return true;
 }
 
 void UnitNormal(const int8_t raw[3], float out[3])
@@ -777,9 +926,14 @@ bool ConvertSkin(const Chunk &chunk, const Vertices &vertices, std::vector<uint8
     weightValues.reserve(table.size() * 16);
 
     for (const VertexKey &vertex : table) {
+        if (!vertex.hasWeight) {
+            SetError(error, "a skinned vertex has no weights");
+            return false;
+        }
         uint8_t boneRow[4];
         float weightRow[4];
-        WeightsAndBones(vertex.weightBits, boneRow, weightRow);
+        if (!WeightsAndBones(vertex.weightBits, boneRow, weightRow, error))
+            return false;
         for (int c = 0; c < 4; ++c) {
             if (boneRow[c] >= bones) {
                 SetError(error, "a vertex names a bone that the skin does not have");
@@ -853,8 +1007,13 @@ bool ConvertGeometry(Chunk &geometry, uint32_t pipeline, Report *report, std::st
         return false;
     }
     std::vector<uint32_t> materials(meshCount);
-    for (uint32_t m = 0; m < meshCount; ++m)
+    for (uint32_t m = 0; m < meshCount; ++m) {
         materials[m] = ReadU32LE(meshList->data.data() + 12 + static_cast<size_t>(m) * 8 + 4);
+        if (materials[m] > 0xFFFFu) {
+            SetError(error, "a mesh material index exceeds 16 bits");
+            return false;
+        }
+    }
 
     std::vector<NativeMeshSlice> nativeMeshes;
     if (!ExtractNativeMeshes(*native, &nativeMeshes, error))
@@ -917,10 +1076,13 @@ bool ConvertGeometry(Chunk &geometry, uint32_t pipeline, Report *report, std::st
     }
 
     std::vector<uint8_t> body;
-    const size_t bodyEstimate =
-        16 + (prelit ? count * 4 : 0) + count * layers * 8 + totalTriangles * 8 + 24 +
-        count * 12 + (normals ? count * 12 : 0);
-    body.reserve(bodyEstimate);
+    const uint64_t bodyEstimate64 =
+        16u + (prelit ? static_cast<uint64_t>(count) * 4u : 0u) +
+        static_cast<uint64_t>(count) * layers * 8u + static_cast<uint64_t>(totalTriangles) * 8u +
+        24u + static_cast<uint64_t>(count) * 12u +
+        (normals ? static_cast<uint64_t>(count) * 12u : 0u);
+    if (bodyEstimate64 <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        body.reserve(static_cast<size_t>(bodyEstimate64));
 
     AppendU32LE(body, outFlags);
     AppendU32LE(body, static_cast<uint32_t>(totalTriangles));
@@ -992,7 +1154,10 @@ bool ConvertGeometry(Chunk &geometry, uint32_t pipeline, Report *report, std::st
     head->data = std::move(body);
 
     std::vector<uint8_t> stripData;
-    stripData.reserve(12 + meshCount * 8 + totalStripIndices * 4);
+    const uint64_t stripEstimate64 =
+        12u + static_cast<uint64_t>(meshCount) * 8u + static_cast<uint64_t>(totalStripIndices) * 4u;
+    if (stripEstimate64 <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        stripData.reserve(static_cast<size_t>(stripEstimate64));
     AppendU32LE(stripData, 1);
     AppendU32LE(stripData, meshCount);
     AppendU32LE(stripData, static_cast<uint32_t>(totalStripIndices));
@@ -1048,18 +1213,19 @@ bool ConvertGeometry(Chunk &geometry, uint32_t pipeline, Report *report, std::st
     return true;
 }
 
-void ConvertTextureReference(Chunk &texture)
+bool ConvertTextureReference(Chunk &texture, std::string *error)
 {
     Chunk *head = texture.Child(RW_STRUCT);
-    if (head) {
-        std::vector<uint8_t> trimmed;
-        trimmed.reserve(4);
-        const size_t keep = std::min<size_t>(2, head->data.size());
-        trimmed.insert(trimmed.end(), head->data.begin(), head->data.begin() + keep);
-        trimmed.push_back(0);
-        trimmed.push_back(0);
-        head->data = std::move(trimmed);
+    if (!head || head->data.size() < 2) {
+        SetError(error, "the texture reference has no valid header");
+        return false;
     }
+    std::vector<uint8_t> trimmed;
+    trimmed.reserve(4);
+    trimmed.insert(trimmed.end(), head->data.begin(), head->data.begin() + 2);
+    trimmed.push_back(0);
+    trimmed.push_back(0);
+    head->data = std::move(trimmed);
     Chunk *extension = texture.Child(RW_EXTENSION);
     if (extension) {
         auto &children = extension->children;
@@ -1067,13 +1233,16 @@ void ConvertTextureReference(Chunk &texture)
                                       [](const Chunk &c) { return c.kind == RW_SKY_MIPMAP; }),
                        children.end());
     }
+    return true;
 }
 
-void ConvertMaterials(Chunk &geometry)
+bool ConvertMaterials(Chunk &geometry, std::string *error)
 {
     Chunk *materials = geometry.Child(RW_MATERIAL_LIST);
-    if (!materials)
-        return;
+    if (!materials) {
+        SetError(error, "the geometry has no material list");
+        return false;
+    }
     for (Chunk *material : materials->All(RW_MATERIAL)) {
         Chunk *extension = material->Child(RW_EXTENSION);
         if (extension) {
@@ -1083,28 +1252,40 @@ void ConvertMaterials(Chunk &geometry)
                                [](const Chunk &c) { return c.kind == RW_RIGHT_TO_RENDER; }),
                 children.end());
         }
-        for (Chunk *texture : material->All(RW_TEXTURE))
-            ConvertTextureReference(*texture);
+        for (Chunk *texture : material->All(RW_TEXTURE)) {
+            if (!ConvertTextureReference(*texture, error))
+                return false;
+        }
     }
+    return true;
 }
 
-uint32_t AtomicPipeline(const Chunk &atomic)
+bool AtomicPipeline(const Chunk &atomic, uint32_t *pipelineOut, std::string *error)
 {
+    *pipelineOut = 0;
     const Chunk *extension = atomic.Child(RW_EXTENSION);
     if (!extension)
-        return 0;
+        return true;
     for (const Chunk *child : extension->All(RW_RIGHT_TO_RENDER)) {
-        if (child->data.size() >= 8 && ReadU32LE(child->data.data()) == RW_SKY_PIPELINE)
-            return ReadU32LE(child->data.data() + 4);
+        if (child->data.size() < 8) {
+            SetError(error, "a right-to-render chunk is truncated");
+            return false;
+        }
+        if (ReadU32LE(child->data.data()) == RW_SKY_PIPELINE) {
+            *pipelineOut = ReadU32LE(child->data.data() + 4);
+            return true;
+        }
     }
-    return 0;
+    return true;
 }
 
-void ConvertAtomic(Chunk &atomic, bool skinned, bool reflective)
+bool ConvertAtomic(Chunk &atomic, bool skinned, bool reflective, std::string *error)
 {
     Chunk *extension = atomic.Child(RW_EXTENSION);
-    if (!extension)
-        return;
+    if (!extension) {
+        SetError(error, "an atomic has no extension");
+        return false;
+    }
     std::vector<Chunk> children;
     children.reserve(extension->children.size() + 2);
     bool hasEffects = false;
@@ -1134,6 +1315,7 @@ void ConvertAtomic(Chunk &atomic, bool skinned, bool reflective)
         children.push_back(Chunk::Leaf(RW_PIPELINE_ID, version, std::move(payload)));
     }
     extension->children = std::move(children);
+    return true;
 }
 
 unsigned char ToLowerAsciiChar(unsigned char c)
@@ -1466,7 +1648,11 @@ bool ConvertModel(const uint8_t *data, size_t size, std::vector<uint8_t> *out, R
         std::map<uint32_t, bool> skinned;
         for (size_t i = 0; i < geometries.size(); ++i) {
             Chunk *ext = geometries[i]->Child(RW_EXTENSION);
-            skinned[static_cast<uint32_t>(i)] = ext != nullptr && ext->Child(RW_SKIN) != nullptr;
+            if (!ext) {
+                SetError(error, "geometry " + std::to_string(i) + " has no extension");
+                return false;
+            }
+            skinned[static_cast<uint32_t>(i)] = ext->Child(RW_SKIN) != nullptr;
         }
 
         std::vector<Chunk *> atomics = clump->All(RW_ATOMIC);
@@ -1477,7 +1663,14 @@ bool ConvertModel(const uint8_t *data, size_t size, std::vector<uint8_t> *out, R
                 return false;
             }
             const uint32_t number = ReadU32LE(head->data.data() + 4);
-            pipelines[number] = AtomicPipeline(*atomic);
+            if (number >= geometries.size()) {
+                SetError(error, "an atomic references an out-of-range geometry");
+                return false;
+            }
+            uint32_t pipe = 0;
+            if (!AtomicPipeline(*atomic, &pipe, error))
+                return false;
+            pipelines[number] = pipe;
         }
 
         const Chunk *clumpExt = clump->Child(RW_EXTENSION);
@@ -1490,7 +1683,8 @@ bool ConvertModel(const uint8_t *data, size_t size, std::vector<uint8_t> *out, R
             const uint32_t pipeline = pipeIt != pipelines.end() ? pipeIt->second : 0;
             if (!ConvertGeometry(*geometries[i], pipeline, report, error))
                 return false;
-            ConvertMaterials(*geometries[i]);
+            if (!ConvertMaterials(*geometries[i], error))
+                return false;
         }
 
         for (Chunk *atomic : atomics) {
@@ -1501,7 +1695,8 @@ bool ConvertModel(const uint8_t *data, size_t size, std::vector<uint8_t> *out, R
             const bool isSkinned = skinIt != skinned.end() && skinIt->second;
             // Reflective map atomics get PC pipeline tags while vehicles carry collision chunks.
             const bool reflective = !vehicle && pipeline == SKY_REFLECTIVE_PIPE;
-            ConvertAtomic(*atomic, isSkinned, reflective);
+            if (!ConvertAtomic(*atomic, isSkinned, reflective, error))
+                return false;
             if (reflective && report)
                 report->Add("reflective map atomics");
         }
@@ -1604,54 +1799,90 @@ bool ConvertArchive(const std::string &imagePath, uint64_t archiveOffset,
                 }
             } exitGuard{mutex, activeWorkers, cvWriter};
 
-            Archive workerArchive;
-            std::string openError;
-            if (!workerArchive.Open(imagePath, archiveOffset, &openError)) {
+            try {
+                Archive workerArchive;
+                std::string openError;
+                if (!workerArchive.Open(imagePath, archiveOffset, &openError)) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!fatalAbort) {
+                        fatalAbort = true;
+                        fatalError = openError;
+                    }
+                    cvWorker.notify_all();
+                    cvWriter.notify_all();
+                    return;
+                }
+
+                while (true) {
+                    uint32_t idx = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        while (!cvWorker.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+                            return fatalAbort ||
+                                   (options.cancel &&
+                                    options.cancel->load(std::memory_order_relaxed)) ||
+                                   nextClaim >= total ||
+                                   (nextClaim - nextWrite) < windowSize;
+                        })) {
+                        }
+                        if (fatalAbort ||
+                            (options.cancel && options.cancel->load(std::memory_order_relaxed)) ||
+                            nextClaim >= total) {
+                            return;
+                        }
+                        idx = nextClaim++;
+                    }
+
+                    ConvertedEntry local;
+                    ProcessArchiveEntry(workerArchive, entries[idx], options.clothes, &local);
+
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        ConvertedEntry &slot = window[idx % windowSize];
+                        slot = std::move(local);
+                        slot.ready = true;
+                    }
+                    cvWriter.notify_one();
+                }
+            } catch (const std::exception &ex) {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!fatalAbort) {
                     fatalAbort = true;
-                    fatalError = openError;
+                    fatalError = std::string("archive worker failed: ") + ex.what();
                 }
                 cvWorker.notify_all();
                 cvWriter.notify_all();
-                return;
-            }
-
-            while (true) {
-                uint32_t idx = 0;
-                {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    while (!cvWorker.wait_for(lock, std::chrono::milliseconds(50), [&]() {
-                        return fatalAbort ||
-                               (options.cancel &&
-                                options.cancel->load(std::memory_order_relaxed)) ||
-                               nextClaim >= total ||
-                               (nextClaim - nextWrite) < windowSize;
-                    })) {
-                    }
-                    if (fatalAbort ||
-                        (options.cancel && options.cancel->load(std::memory_order_relaxed)) ||
-                        nextClaim >= total) {
-                        return;
-                    }
-                    idx = nextClaim++;
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!fatalAbort) {
+                    fatalAbort = true;
+                    fatalError = "archive worker failed with unknown exception";
                 }
-
-                ConvertedEntry local;
-                ProcessArchiveEntry(workerArchive, entries[idx], options.clothes, &local);
-
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    ConvertedEntry &slot = window[idx % windowSize];
-                    slot = std::move(local);
-                    slot.ready = true;
-                }
-                cvWriter.notify_one();
+                cvWorker.notify_all();
+                cvWriter.notify_all();
             }
         };
 
         std::vector<std::thread> pool;
         pool.reserve(threads);
+        struct PoolJoinGuard {
+            std::vector<std::thread> &threads;
+            std::mutex &m;
+            bool &abortFlag;
+            std::condition_variable &cvW;
+            ~PoolJoinGuard()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    abortFlag = true;
+                }
+                cvW.notify_all();
+                for (std::thread &worker : threads) {
+                    if (worker.joinable())
+                        worker.join();
+                }
+            }
+        } poolGuard{pool, mutex, fatalAbort, cvWorker};
         bool spawnFailed = false;
         std::string spawnError;
         for (unsigned t = 0; t < threads; ++t) {

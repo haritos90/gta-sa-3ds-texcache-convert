@@ -125,6 +125,18 @@ public:
         }
         return OpenExecutable(error);
     }
+    virtual std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(
+        std::string *error, const std::atomic<bool> *cancelA,
+        const std::atomic<bool> *cancelB) const
+    {
+        if ((cancelA && cancelA->load(std::memory_order_relaxed)) ||
+            (cancelB && cancelB->load(std::memory_order_relaxed))) {
+            if (error)
+                *error = "operation cancelled";
+            return nullptr;
+        }
+        return OpenExecutable(error, cancelA ? cancelA : cancelB);
+    }
 };
 
 struct PatchSourceOptions {

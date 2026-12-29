@@ -15,6 +15,7 @@ namespace Ps2 {
 static constexpr uint16_t kGxtVersion = 4;
 static constexpr uint16_t kGxtBits = 8;
 static constexpr size_t kGxtMaxTables = 200;
+static constexpr size_t kGxtMaxTableEntries = 32767;
 static constexpr size_t kGxtMaxTableName = 7;
 static constexpr size_t kGxtLanguageCount = 5;
 

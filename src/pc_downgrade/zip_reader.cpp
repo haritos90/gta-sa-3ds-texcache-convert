@@ -17,6 +17,7 @@
 #include <utility>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/types.h>
 #endif
 
@@ -1021,7 +1022,9 @@ bool ParseZip64Extra(const uint8_t *extra, size_t extraLen, Entry *entry, uint32
                 entry->localHeaderOffset = ReadLe64(extra + fieldPos);
                 fieldPos += 8u;
             }
-            if (*diskStart == 0xFFFFu && fieldEnd - fieldPos >= 4u) {
+            if (*diskStart == 0xFFFFu) {
+                if (fieldEnd - fieldPos < 4u)
+                    return false;
                 *diskStart = ReadLe32(extra + fieldPos);
             }
             return true;
@@ -1246,6 +1249,14 @@ bool Archive::OpenFile(const std::string &path, std::string *error)
         SetError(error, "zip: open " + path + ": " + std::generic_category().message(err));
         return false;
     }
+#ifndef _WIN32
+    struct stat st{};
+    if (::fstat(::fileno(file), &st) == 0 && S_ISDIR(st.st_mode)) {
+        std::fclose(file);
+        SetError(error, "zip: path is a directory: " + path);
+        return false;
+    }
+#endif
     errno = 0;
     if (!SeekFile64(file, 0, SEEK_END)) {
         const int err = errno;

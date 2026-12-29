@@ -195,6 +195,29 @@ std::string DedupeKeyForPath(const std::string &path)
 bool ReadLineFromStdin(std::string *out)
 {
     out->clear();
+#ifdef _WIN32
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (hIn != nullptr && hIn != INVALID_HANDLE_VALUE && GetConsoleMode(hIn, &mode) != 0) {
+        std::wstring wideLine;
+        wchar_t wbuf[256];
+        for (;;) {
+            DWORD readCount = 0;
+            if (!ReadConsoleW(hIn, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])), &readCount, nullptr) ||
+                readCount == 0) {
+                if (wideLine.empty())
+                    return false;
+                break;
+            }
+            wideLine.append(wbuf, wbuf + readCount);
+            if (wideLine.find(L'\n') != std::wstring::npos)
+                break;
+        }
+        while (!wideLine.empty() && (wideLine.back() == L'\n' || wideLine.back() == L'\r'))
+            wideLine.pop_back();
+        return PathUtil::WideToUtf8(wideLine, out);
+    }
+#endif
     char buf[512];
     bool readAny = false;
     for (;;) {

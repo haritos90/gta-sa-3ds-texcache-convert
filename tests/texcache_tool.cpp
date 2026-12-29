@@ -1351,6 +1351,47 @@ void TestHostHardening()
         Remove(symCacheOut);
         Remove(victim);
     }
+
+    // Existing directory at textures.cache is rejected cleanly.
+    {
+        std::string dirCacheOut = work + "/dir-cache-out";
+        mkdir(dirCacheOut.c_str(), 0755);
+        mkdir(Cache(dirCacheOut).c_str(), 0755);
+        TexCacheHost::Summary sum;
+        CHECK(!Run(dirCacheOut, 1, true, &sum));
+        Remove(dirCacheOut);
+    }
+
+    // Dump rejects corrupt section whose firstSlot + slotCount overflows header.slotCount.
+    {
+        std::string ovfDir = work + "/dump-overflow";
+        Remove(ovfDir);
+        mkdir(ovfDir.c_str(), 0755);
+        Bytes pack(3 * TexCache::SECTOR_BYTES, 0);
+        TexCache::PackHeader hdr{};
+        hdr.formatMajor = TexCache::FORMAT_MAJOR;
+        hdr.formatMinor = TexCache::FORMAT_MINOR;
+        hdr.formatPatch = TexCache::FORMAT_PATCH;
+        hdr.conversionMajor = TexCache::CONVERSION_MAJOR;
+        hdr.conversionMinor = TexCache::CONVERSION_MINOR;
+        hdr.conversionPatch = TexCache::CONVERSION_PATCH;
+        hdr.generator = TexCache::GENERATOR_HOST;
+        hdr.sectionCount = 1;
+        hdr.sectionTableSector = 1;
+        hdr.slotCount = 1;
+        hdr.slotTableSector = 2;
+        hdr.dataSector = 3;
+        TexCache::WriteHeader(hdr, pack.data());
+        TexCache::PackSection sec{};
+        sec.kind = TexCache::SECTION_LOOSE;
+        sec.firstSlot = 0xFFFFFFFEu;
+        sec.slotCount = 4;
+        std::strcpy(sec.path, "models/bad.txd");
+        TexCache::WriteSection(sec, pack.data() + TexCache::SECTOR_BYTES);
+        CHECK(WriteFile(Cache(ovfDir), pack));
+        CHECK(TexCacheHost::Dump(ovfDir, game, "models/bad.txd", "bad.txd", ovfDir + "/png") != 0);
+        Remove(ovfDir);
+    }
 }
 
 }  // namespace

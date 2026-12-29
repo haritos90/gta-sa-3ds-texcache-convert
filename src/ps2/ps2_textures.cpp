@@ -95,10 +95,13 @@ std::vector<uint8_t> SplitNibbles(const uint8_t *data, size_t size)
 
 std::vector<uint8_t> PackNibbles(const std::vector<uint8_t> &indices)
 {
-    const size_t pairs = indices.size() / 2;
-    std::vector<uint8_t> out(pairs);
-    for (size_t i = 0; i < pairs; ++i)
-        out[i] = static_cast<uint8_t>((indices[i * 2] & 0x0Fu) | ((indices[i * 2 + 1] & 0x0Fu) << 4));
+    const size_t outSize = (indices.size() + 1u) / 2u;
+    std::vector<uint8_t> out(outSize);
+    for (size_t i = 0; i < outSize; ++i) {
+        const uint8_t low = indices[i * 2] & 0x0Fu;
+        const uint8_t high = (i * 2 + 1 < indices.size()) ? (indices[i * 2 + 1] & 0x0Fu) : 0u;
+        out[i] = static_cast<uint8_t>(low | (high << 4));
+    }
     return out;
 }
 
@@ -152,22 +155,83 @@ bool GetCachedBlockOrder(uint32_t width, uint32_t height,
     return true;
 }
 
-bool ReadPalette(const uint8_t *data, size_t size, uint32_t depth, std::vector<uint8_t> *palette,
-                 std::string *error)
+bool PaletteEntryBytes(uint32_t depth, uint32_t raster, size_t *entryBytesOut,
+                       std::string *error)
 {
-    if (depth == 4) {
-        if (size < 64) {
-            SetError(error, "a 4-bit palette is too short");
+    const uint32_t pixelFormat = raster & RASTER_PIXEL_FORMAT_MASK;
+    if (depth == 32) {
+        if (pixelFormat != RASTER_DEFAULT && pixelFormat != RASTER_8888) {
+            SetError(error, "unknown 32-bit raster format " + HexFormat(raster));
             return false;
+        }
+        if (entryBytesOut)
+            *entryBytesOut = 0;
+        return true;
+    }
+    if (depth != 4 && depth != 8) {
+        SetError(error, "unknown picture depth " + std::to_string(depth));
+        return false;
+    }
+    if (pixelFormat == RASTER_DEFAULT || pixelFormat == RASTER_8888) {
+        if (entryBytesOut)
+            *entryBytesOut = 4;
+        return true;
+    }
+    if (pixelFormat == RASTER_1555) {
+        if (entryBytesOut)
+            *entryBytesOut = 2;
+        return true;
+    }
+    SetError(error, "unknown " + std::to_string(depth) + "-bit raster format " + HexFormat(raster));
+    return false;
+}
+
+std::vector<uint8_t> Decode1555Palette(const uint8_t *data, size_t count)
+{
+    std::vector<uint8_t> out(count * 4u);
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t pixel =
+            static_cast<uint16_t>(data[i * 2u]) | (static_cast<uint16_t>(data[i * 2u + 1u]) << 8);
+        const size_t base = i * 4u;
+        out[base] = static_cast<uint8_t>((pixel << 3) & 0xF8u);
+        out[base + 1] = static_cast<uint8_t>((pixel >> 2) & 0xF8u);
+        out[base + 2] = static_cast<uint8_t>((pixel >> 7) & 0xF8u);
+        out[base + 3] = (pixel & 0x8000u) ? 255u : 0u;
+    }
+    return out;
+}
+
+bool ReadPalette(const uint8_t *data, size_t size, uint32_t depth, uint32_t raster,
+                 std::vector<uint8_t> *palette, std::string *error)
+{
+    size_t entryBytes = 0;
+    if (!PaletteEntryBytes(depth, raster, &entryBytes, error))
+        return false;
+    const size_t count = (depth == 4) ? 16u : 256u;
+    const size_t need = count * entryBytes;
+    if (size < need) {
+        SetError(error, "a " + std::to_string(depth) + "-bit palette is too short");
+        return false;
+    }
+    if (depth == 4) {
+        if (entryBytes == 2) {
+            *palette = Decode1555Palette(data, 16u);
+            return true;
         }
         *palette = ConvertAlpha(data, 64);
         return true;
     }
-    if (size < 1024) {
-        SetError(error, "an 8-bit palette is too short");
-        return false;
-    }
     // PS2 256-colour palettes are uploaded in CSM1 order with swapped middle blocks.
+    if (entryBytes == 2) {
+        std::vector<uint8_t> ordered(512u);
+        for (uint32_t index = 0; index < 256; ++index) {
+            const uint32_t src = (index & ~0x18u) | ((index & 8u) << 1) | ((index & 16u) >> 1);
+            std::memcpy(ordered.data() + static_cast<size_t>(index) * 2u,
+                        data + static_cast<size_t>(src) * 2u, 2u);
+        }
+        *palette = Decode1555Palette(ordered.data(), 256u);
+        return true;
+    }
     std::vector<uint8_t> unswizzled(1024);
     for (uint32_t index = 0; index < 256; ++index) {
         const uint32_t src = (index & ~0x18u) | ((index & 8u) << 1) | ((index & 16u) >> 1);
@@ -220,18 +284,36 @@ bool ReadLevel(const uint8_t *pixels, size_t pixelBytes, uint32_t across, uint32
     }
     if (depth == 32) {
         const size_t maxPixels = pixelBytes / 4u;
-        if (width > maxPixels || height > maxPixels / width) {
+        if (across < width || down < height || across > maxPixels || height > maxPixels / across) {
             SetError(error, "a 32-bit picture is too short");
             return false;
         }
-        const size_t needed = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-        *out = ConvertAlpha(pixels, needed);
+        if (across == width) {
+            const size_t needed = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+            *out = ConvertAlpha(pixels, needed);
+            return true;
+        }
+        const size_t stride = static_cast<size_t>(across) * 4u;
+        const size_t rowBytes = static_cast<size_t>(width) * 4u;
+        std::vector<uint8_t> cropped(rowBytes * static_cast<size_t>(height));
+        for (uint32_t y = 0; y < height; ++y) {
+            std::memcpy(cropped.data() + static_cast<size_t>(y) * rowBytes,
+                        pixels + static_cast<size_t>(y) * stride, rowBytes);
+        }
+        for (size_t i = 3; i < cropped.size(); i += 4)
+            cropped[i] = ScaleAlpha(cropped[i]);
+        *out = std::move(cropped);
         return true;
     }
 
-    // Palettised images are uploaded at half width and height in 32-bit blocks.
-    const uint64_t fullWidth64 = static_cast<uint64_t>(across) * 2u;
-    const uint64_t fullHeight64 = static_cast<uint64_t>(down) * 2u;
+    // Small 4-bit and all 8-bit images upload twiddled at half width and height.
+    const bool twiddled =
+        (depth == 8) ||
+        (((static_cast<uint64_t>(height) * static_cast<uint64_t>(width) * depth) >> 7) < 0x7FFFu);
+    const uint64_t fullWidth64 =
+        twiddled ? (static_cast<uint64_t>(across) * 2u) : static_cast<uint64_t>(across);
+    const uint64_t fullHeight64 =
+        twiddled ? (static_cast<uint64_t>(down) * 2u) : static_cast<uint64_t>(down);
     if (fullWidth64 == 0 || fullHeight64 == 0 || fullWidth64 > MAX_TEXTURE_DIM ||
         fullHeight64 > MAX_TEXTURE_DIM) {
         SetError(error, "invalid palettised upload dimensions");
@@ -257,22 +339,37 @@ bool ReadLevel(const uint8_t *pixels, size_t pixelBytes, uint32_t across, uint32
         return false;
     }
 
-    std::shared_ptr<const std::vector<uint32_t>> order;
-    if (!GetCachedBlockOrder(fullWidth, fullHeight, &order, error))
-        return false;
-
-    const uint32_t *places = order->data();
     out->resize(static_cast<size_t>(width) * height);
-    if (fullWidth == width) {
-        const size_t total = static_cast<size_t>(width) * height;
-        for (size_t i = 0; i < total; ++i)
-            (*out)[i] = indices[places[i]];
+    if (twiddled) {
+        if ((fullWidth % 16u) != 0 || (fullHeight % 4u) != 0) {
+            SetError(error, "twiddled " + std::to_string(depth) + "-bit upload " +
+                                std::to_string(fullWidth) + " x " + std::to_string(fullHeight) +
+                                " is not aligned to 16 x 4");
+            return false;
+        }
+        std::shared_ptr<const std::vector<uint32_t>> order;
+        if (!GetCachedBlockOrder(fullWidth, fullHeight, &order, error))
+            return false;
+
+        const uint32_t *places = order->data();
+        if (fullWidth == width) {
+            const size_t total = static_cast<size_t>(width) * height;
+            for (size_t i = 0; i < total; ++i)
+                (*out)[i] = indices[places[i]];
+        } else {
+            for (uint32_t y = 0; y < height; ++y) {
+                const size_t srcRow = static_cast<size_t>(y) * fullWidth;
+                const size_t dstRow = static_cast<size_t>(y) * width;
+                for (uint32_t x = 0; x < width; ++x)
+                    (*out)[dstRow + x] = indices[places[srcRow + x]];
+            }
+        }
+    } else if (fullWidth == width) {
+        std::memcpy(out->data(), indices, static_cast<size_t>(width) * height);
     } else {
         for (uint32_t y = 0; y < height; ++y) {
-            const size_t srcRow = static_cast<size_t>(y) * fullWidth;
-            const size_t dstRow = static_cast<size_t>(y) * width;
-            for (uint32_t x = 0; x < width; ++x)
-                (*out)[dstRow + x] = indices[places[srcRow + x]];
+            std::memcpy(out->data() + static_cast<size_t>(y) * width,
+                        indices + static_cast<size_t>(y) * fullWidth, width);
         }
     }
     return true;
@@ -296,21 +393,24 @@ bool Texture::HasAlpha() const
 {
     if (levels.empty())
         return false;
-    const std::vector<uint8_t> &top = levels[0];
     if (!hasPalette) {
-        for (size_t i = 3; i < top.size(); i += 4) {
-            if (top[i] < 255)
-                return true;
+        for (const std::vector<uint8_t> &level : levels) {
+            for (size_t i = 3; i < level.size(); i += 4) {
+                if (level[i] < 255)
+                    return true;
+            }
         }
         return false;
     }
     bool seen[256] = {false};
-    for (uint8_t index : top) {
-        if (!seen[index]) {
-            seen[index] = true;
-            const size_t alphaOffset = static_cast<size_t>(index) * 4 + 3;
-            if (alphaOffset < palette.size() && palette[alphaOffset] < 255)
-                return true;
+    for (const std::vector<uint8_t> &level : levels) {
+        for (uint8_t index : level) {
+            if (!seen[index]) {
+                seen[index] = true;
+                const size_t alphaOffset = static_cast<size_t>(index) * 4 + 3;
+                if (alphaOffset < palette.size() && palette[alphaOffset] < 255)
+                    return true;
+            }
         }
     }
     return false;
@@ -324,7 +424,8 @@ bool BuildBlockOrder(uint32_t width, uint32_t height, std::vector<uint32_t> *ord
         return false;
     }
     order->clear();
-    if (width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM) {
+    if (width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM ||
+        (width % 16u) != 0 || (height % 4u) != 0) {
         SetError(error, "invalid swizzle dimensions " + std::to_string(width) + " x " +
                             std::to_string(height));
         return false;
@@ -421,10 +522,20 @@ bool ReadTexture(const Chunk &native, Texture *out, bool tolerateTrailingPadding
 
     const std::vector<uint8_t> &data = pixels.data;
     if ((depth != 4 && depth != 8 && depth != 32) || (raster & RASTER_HAS_HEADERS) == 0 ||
-        data.size() != static_cast<uint64_t>(texelBytes) + paletteBytes) {
+        texelBytes == 0 || data.size() != static_cast<uint64_t>(texelBytes) + paletteBytes) {
         SetError(error, "unknown picture form: " + std::to_string(depth) + " bits, raster " +
                             HexFormat(raster));
         return false;
+    }
+    size_t entryBytes = 0;
+    if (!PaletteEntryBytes(depth, raster, &entryBytes, error))
+        return false;
+    if (depth <= 8) {
+        const size_t need = (depth == 4 ? 16u : 256u) * entryBytes;
+        if (static_cast<uint64_t>(paletteBytes) < TEXTURE_UPLOAD_HEADER + need) {
+            SetError(error, "a " + std::to_string(depth) + "-bit palette is too short");
+            return false;
+        }
     }
 
     Texture tex;
@@ -488,7 +599,7 @@ bool ReadTexture(const Chunk &native, Texture *out, bool tolerateTrailingPadding
             return false;
         }
         const size_t paletteStart = static_cast<size_t>(paletteStart64);
-        if (!ReadPalette(data.data() + paletteStart, data.size() - paletteStart, depth,
+        if (!ReadPalette(data.data() + paletteStart, data.size() - paletteStart, depth, raster,
                          &tex.palette, error)) {
             return false;
         }

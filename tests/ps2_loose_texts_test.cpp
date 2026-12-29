@@ -1203,6 +1203,21 @@ void TestLooseTxdHardening()
     // Zero dimensions and non-STRUCT body sub-chunks are rejected cleanly.
     Bytes zeroDim = MakeDiscDictionary({MakeDiscTexture("zero", 0, 16, 32, Bytes(64, 0))});
     CHECK(!Ps2::ConvertLooseTxdBytes(zeroDim.data(), zeroDim.size(), opts, &out, &report, &err));
+    {
+        Bytes badBody;
+        AppendBytes(badBody, MakeRwChunk(0x02u, Bytes(64, 0)));
+        AppendBytes(badBody, MakeRwChunk(0x01u, Bytes(16, 0)));
+        Bytes plat = {'P', 'S', '2', '\0'};
+        PutLe32(plat, 0x1106u);
+        Bytes nativePayload;
+        AppendBytes(nativePayload, MakeRwChunk(0x01u, plat));
+        AppendBytes(nativePayload, MakeRwChunk(0x02u, MakeBytes("bsub\0\0\0\0")));
+        AppendBytes(nativePayload, MakeRwChunk(0x02u, Bytes(4, 0)));
+        AppendBytes(nativePayload, MakeRwChunk(0x01u, badBody));
+        AppendBytes(nativePayload, MakeRwChunk(0x03u, {}));
+        Bytes badSub = MakeDiscDictionary({MakeRwChunk(0x15u, nativePayload)});
+        CHECK(!Ps2::ConvertLooseTxdBytes(badSub.data(), badSub.size(), opts, &out, &report, &err));
+    }
 
     // Preserves callback error context when both callback and built-in fallback fail.
     {
@@ -1262,6 +1277,109 @@ void TestLooseTxdHardening()
         CHECK(!Ps2::ExecuteLoosePlan(discPaths, readDisc, readGta3, failWrite, &failRes, nullptr, &planErr));
         CHECK(!failRes.failures.empty());
         CHECK(planErr.find("disk full") != std::string::npos);
+    }
+
+    // Rename validation rejects missing sources, target collisions, embedded NULs, and output collisions.
+    {
+        Bytes pal8 = MakeGreyPalette(8, nullptr);
+        Bytes twoTex = MakeDiscDictionary({MakeDiscTexture("one", 16, 16, 8, Bytes(256, 1), pal8),
+                                           MakeDiscTexture("two", 16, 16, 8, Bytes(256, 2), pal8)});
+        Ps2::LooseTxdOptions renOpts;
+        renOpts.renames = {{"missing", "renamed"}};
+        CHECK(!Ps2::ConvertLooseTxdBytes(twoTex.data(), twoTex.size(), renOpts, &out, &report, &err));
+        renOpts.renames = {{"one", "two"}};
+        CHECK(!Ps2::ConvertLooseTxdBytes(twoTex.data(), twoTex.size(), renOpts, &out, &report, &err));
+        std::string nulTarget = "ab";
+        nulTarget.push_back('\0');
+        nulTarget.push_back('c');
+        renOpts.renames = {{"one", nulTarget}};
+        CHECK(!Ps2::ConvertLooseTxdBytes(twoTex.data(), twoTex.size(), renOpts, &out, &report, &err));
+
+        std::vector<Ps2::LooseManifestEntry> plan;
+        CHECK(!Ps2::PlanLooseDictionaries(
+            {"MODELS/TXD/LOADSCS.TXD", "MODELS/EFFECTS.TXD", "MODELS/EFFECTSPC.TXD"}, &plan, &err));
+    }
+
+    // Unknown action tokens are preserved verbatim and flagged as leftovers; ~K~~X~ keeps working.
+    {
+        std::vector<std::pair<std::string, std::string>> reps;
+        const std::string unk1 = "Press ~k~~UNKNOWN~ now";
+        auto out1 = Ps2::RemapPs2Tokens("MAIN", 1u, reinterpret_cast<const uint8_t *>(unk1.data()),
+                                        unk1.size(), &reps);
+        CHECK(std::string(out1.begin(), out1.end()) == unk1);
+        CHECK(reps.empty());
+        auto left1 = Ps2::FindPs2ButtonTokens(out1);
+        CHECK(left1.size() == 1 && left1[0] == "~k~~UNKNOWN~");
+
+        const std::string unk2 = "Press ~K~~UNKNOWN~ now";
+        auto out2 = Ps2::RemapPs2Tokens("MAIN", 1u, reinterpret_cast<const uint8_t *>(unk2.data()),
+                                        unk2.size(), &reps);
+        CHECK(std::string(out2.begin(), out2.end()) == unk2);
+        auto left2 = Ps2::FindPs2ButtonTokens(out2);
+        CHECK(left2.size() == 1 && left2[0] == "~K~~UNKNOWN~");
+
+        const std::string unk3 = "Press ~k~~bad_act~ and ~K~~FOO-BAR~ and ~k~~X~";
+        auto out3 = Ps2::RemapPs2Tokens("MAIN", 1u, reinterpret_cast<const uint8_t *>(unk3.data()),
+                                        unk3.size(), &reps);
+        CHECK(std::string(out3.begin(), out3.end()) == unk3);
+        auto left3 = Ps2::FindPs2ButtonTokens(out3);
+        CHECK(left3.size() == 3 && left3[0] == "~k~~bad_act~" && left3[1] == "~K~~FOO-BAR~" &&
+              left3[2] == "~k~~X~");
+
+        const std::string adj = "~K~~X~";
+        auto outAdj = Ps2::RemapPs2Tokens("MAIN", 1u, reinterpret_cast<const uint8_t *>(adj.data()),
+                                          adj.size(), &reps);
+        CHECK(std::string(outAdj.begin(), outAdj.end()) == "~k~~PED_ANSWER_PHONE~~k~~PED_SPRINT~");
+        CHECK(Ps2::FindPs2ButtonTokens(outAdj).empty());
+    }
+
+    // ReadGxt rejects duplicate TABL, duplicate TKEY, header/TABL overlap, and bad table names; WriteGxt caps entries.
+    {
+        auto buildGxtRaw = [](const std::vector<std::tuple<std::string, uint32_t, Bytes>> &tabs) {
+            Bytes raw = {4, 0, 8, 0, 'T', 'A', 'B', 'L'};
+            PutLe32(raw, static_cast<uint32_t>(tabs.size() * 12));
+            for (const auto &t : tabs) {
+                Bytes nm(8, 0);
+                std::memcpy(nm.data(), std::get<0>(t).data(),
+                            std::min<size_t>(8, std::get<0>(t).size()));
+                AppendBytes(raw, nm);
+                PutLe32(raw, std::get<1>(t));
+            }
+            for (const auto &t : tabs)
+                AppendBytes(raw, std::get<2>(t));
+            return raw;
+        };
+        Bytes emptyTbl = {'T', 'K', 'E', 'Y', 0, 0, 0, 0, 'T', 'D', 'A', 'T', 0, 0, 0, 0};
+        Ps2::GxtArchive arch;
+        // Duplicate TABL.
+        Bytes dupTabl = buildGxtRaw({{"MAIN", 24u, emptyTbl}, {"MAIN", 24u, emptyTbl}});
+        CHECK(!Ps2::ReadGxt(dupTabl.data(), dupTabl.size(), &arch, &err));
+        // Offset overlapping TABL.
+        Bytes ovlTabl = buildGxtRaw({{"MAIN", 12u, emptyTbl}});
+        CHECK(!Ps2::ReadGxt(ovlTabl.data(), ovlTabl.size(), &arch, &err));
+        // Empty and 8-byte table names.
+        Bytes empName = buildGxtRaw({{"", 24u, emptyTbl}});
+        CHECK(!Ps2::ReadGxt(empName.data(), empName.size(), &arch, &err));
+        Bytes longName = buildGxtRaw({{"ABCDEFGH", 24u, emptyTbl}});
+        CHECK(!Ps2::ReadGxt(longName.data(), longName.size(), &arch, &err));
+        // Duplicate TKEY hash.
+        Bytes dupTkeyTbl = {'T', 'K', 'E', 'Y'};
+        PutLe32(dupTkeyTbl, 16u);
+        PutLe32(dupTkeyTbl, 0u);
+        PutLe32(dupTkeyTbl, 0x1234u);
+        PutLe32(dupTkeyTbl, 0u);
+        PutLe32(dupTkeyTbl, 0x1234u);
+        AppendBytes(dupTkeyTbl, Bytes{'T', 'D', 'A', 'T', 2, 0, 0, 0, 'A', 0});
+        Bytes dupTkey = buildGxtRaw({{"MAIN", 24u, dupTkeyTbl}});
+        CHECK(!Ps2::ReadGxt(dupTkey.data(), dupTkey.size(), &arch, &err));
+        // WriteGxt rejects > 32767 entries.
+        Ps2::GxtArchive huge;
+        Ps2::GxtTable hugeMain;
+        hugeMain.name = "MAIN";
+        for (uint32_t i = 0; i <= Ps2::kGxtMaxTableEntries; ++i)
+            hugeMain.entries.emplace(i, Bytes{'x'});
+        huge.tables.push_back(std::move(hugeMain));
+        CHECK(!Ps2::WriteGxt(huge, &out, &err));
     }
 }
 

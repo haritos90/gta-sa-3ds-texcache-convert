@@ -24,6 +24,9 @@ static constexpr uint32_t kRasterHasHeaders = 0x20000u;
 static constexpr uint32_t kRasterMipmap = 0x8000u;
 static constexpr uint32_t kRasterPalette8 = 0x2000u;
 static constexpr uint32_t kRasterPalette4 = 0x4000u;
+static constexpr uint32_t kRasterPixelFormatMask = 0x0F00u;
+static constexpr uint32_t kRasterDefault = 0x0000u;
+static constexpr uint32_t kRaster1555 = 0x0100u;
 static constexpr uint32_t kRaster8888 = 0x0500u;
 static constexpr uint32_t kRaster888 = 0x0600u;
 static constexpr uint32_t kD3dA8R8G8B8 = 21u;
@@ -428,17 +431,20 @@ struct DecodedTexture {
     {
         if (levels.empty())
             return false;
-        const std::vector<uint8_t> &top = levels[0];
         if (!hasPalette) {
-            for (size_t i = 3; i < top.size(); i += 4) {
-                if (top[i] < 255u)
-                    return true;
+            for (const std::vector<uint8_t> &level : levels) {
+                for (size_t i = 3; i < level.size(); i += 4) {
+                    if (level[i] < 255u)
+                        return true;
+                }
             }
             return false;
         }
         bool used[256] = {};
-        for (uint8_t idx : top)
-            used[idx] = true;
+        for (const std::vector<uint8_t> &level : levels) {
+            for (uint8_t idx : level)
+                used[idx] = true;
+        }
         size_t entryCount = palette.size() / 4;
         for (size_t i = 0; i < 256 && i < entryCount; i++) {
             if (used[i] && palette[4 * i + 3] < 255u)
@@ -465,20 +471,88 @@ void ScalePs2AlphaInPlace(std::vector<uint8_t> &rgba)
     }
 }
 
-bool ReadPs2Palette(const uint8_t *data, size_t size, uint32_t depth, std::vector<uint8_t> *out, std::string *err)
+bool PaletteEntryBytes(uint32_t depth, uint32_t raster, size_t *entryBytesOut, std::string *err)
 {
+    uint32_t pixelFormat = raster & kRasterPixelFormatMask;
+    if (depth == 32) {
+        if (pixelFormat != kRasterDefault && pixelFormat != kRaster8888) {
+            SetError(err, "unsupported 32-bit PlayStation 2 raster format");
+            return false;
+        }
+        if (entryBytesOut != nullptr)
+            *entryBytesOut = 0;
+        return true;
+    }
+    if (depth != 4 && depth != 8) {
+        SetError(err, "unsupported PlayStation 2 picture depth");
+        return false;
+    }
+    if (pixelFormat == kRasterDefault || pixelFormat == kRaster8888) {
+        if (entryBytesOut != nullptr)
+            *entryBytesOut = 4;
+        return true;
+    }
+    if (pixelFormat == kRaster1555) {
+        if (entryBytesOut != nullptr)
+            *entryBytesOut = 2;
+        return true;
+    }
+    SetError(err, "unsupported palettised PlayStation 2 raster format");
+    return false;
+}
+
+std::vector<uint8_t> Decode1555Palette(const uint8_t *data, size_t count)
+{
+    std::vector<uint8_t> out(count * 4u);
+    for (size_t i = 0; i < count; i++) {
+        uint16_t pixel =
+            static_cast<uint16_t>(data[i * 2u]) | (static_cast<uint16_t>(data[i * 2u + 1u]) << 8);
+        size_t base = i * 4u;
+        out[base] = static_cast<uint8_t>((pixel << 3) & 0xF8u);
+        out[base + 1] = static_cast<uint8_t>((pixel >> 2) & 0xF8u);
+        out[base + 2] = static_cast<uint8_t>((pixel >> 7) & 0xF8u);
+        out[base + 3] = (pixel & 0x8000u) ? 255u : 0u;
+    }
+    return out;
+}
+
+bool ReadPs2Palette(const uint8_t *data,
+                    size_t size,
+                    uint32_t depth,
+                    uint32_t raster,
+                    std::vector<uint8_t> *out,
+                    std::string *err)
+{
+    size_t entryBytes = 0;
+    if (!PaletteEntryBytes(depth, raster, &entryBytes, err))
+        return false;
     if (depth == 4) {
         // Some PS2 4-bit icons upload fewer than 16 palette entries before zero-padding.
+        if (entryBytes == 2) {
+            size_t count = std::min<size_t>(size / 2u, 16u);
+            *out = Decode1555Palette(data, count);
+            return true;
+        }
         size_t take = std::min<size_t>(size, 64);
         out->assign(data, data + take);
         ScalePs2AlphaInPlace(*out);
         return true;
     }
-    if (size < 1024) {
+    const size_t need = 256u * entryBytes;
+    if (size < need) {
         SetError(err, "8-bit palette is truncated");
         return false;
     }
     // PS2 256-entry palettes swap bits 3 and 4 of each color index.
+    if (entryBytes == 2) {
+        std::vector<uint8_t> ordered(512u);
+        for (size_t index = 0; index < 256; index++) {
+            size_t src = (index & ~size_t(0x18)) | ((index & 8u) << 1) | ((index & 16u) >> 1);
+            std::memcpy(ordered.data() + 2u * index, data + 2u * src, 2u);
+        }
+        *out = Decode1555Palette(ordered.data(), 256u);
+        return true;
+    }
     out->resize(1024);
     for (size_t index = 0; index < 256; index++) {
         size_t src = (index & ~size_t(0x18)) | ((index & 8u) << 1) | ((index & 16u) >> 1);
@@ -539,18 +613,32 @@ bool UnswizzlePs2Level(const uint8_t *upload,
     }
     if (depth == 32) {
         const size_t maxPixels = uploadSize / 4u;
-        if (width > maxPixels || height > maxPixels / width) {
+        if (across < width || down < height || across > maxPixels || height > maxPixels / across) {
             SetError(err, "a 32-bit picture is too short");
             return false;
         }
-        size_t need = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-        out->assign(upload, upload + need);
+        if (across == width) {
+            size_t need = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+            out->assign(upload, upload + need);
+            ScalePs2AlphaInPlace(*out);
+            return true;
+        }
+        size_t stride = static_cast<size_t>(across) * 4u;
+        size_t rowBytes = static_cast<size_t>(width) * 4u;
+        out->resize(rowBytes * static_cast<size_t>(height));
+        for (size_t y = 0; y < height; y++)
+            std::memcpy(out->data() + y * rowBytes, upload + y * stride, rowBytes);
         ScalePs2AlphaInPlace(*out);
         return true;
     }
 
-    const uint64_t fullWidth64 = static_cast<uint64_t>(across) * 2u;
-    const uint64_t fullHeight64 = static_cast<uint64_t>(down) * 2u;
+    const bool twiddled =
+        (depth == 8) ||
+        (((static_cast<uint64_t>(height) * static_cast<uint64_t>(width) * depth) >> 7) < 0x7FFFu);
+    const uint64_t fullWidth64 =
+        twiddled ? (static_cast<uint64_t>(across) * 2u) : static_cast<uint64_t>(across);
+    const uint64_t fullHeight64 =
+        twiddled ? (static_cast<uint64_t>(down) * 2u) : static_cast<uint64_t>(down);
     if (fullWidth64 == 0 || fullHeight64 == 0 || fullWidth64 > kMaxTextureDim ||
         fullHeight64 > kMaxTextureDim) {
         SetError(err, "invalid palettised upload dimensions");
@@ -580,6 +668,21 @@ bool UnswizzlePs2Level(const uint8_t *upload,
 
     if (indexCount != fullPixels || fullWidth < width || fullHeight < height) {
         SetError(err, "uploaded texel count does not match texture dimensions");
+        return false;
+    }
+
+    if (!twiddled) {
+        if (fullWidth == width) {
+            out->assign(indices, indices + static_cast<size_t>(width) * static_cast<size_t>(height));
+        } else {
+            out->resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+            for (size_t y = 0; y < height; y++)
+                std::memcpy(out->data() + y * width, indices + y * fullWidth, width);
+        }
+        return true;
+    }
+    if ((fullWidth % 16u) != 0 || (fullHeight % 4u) != 0) {
+        SetError(err, "twiddled upload dimensions are not aligned to 16 x 4");
         return false;
     }
 
@@ -672,9 +775,17 @@ bool DecodePs2Texture(const uint8_t *fileData,
     const uint8_t *pixels = fileData + bodyParts[1].dataOffset;
     size_t pixelSize = bodyParts[1].dataSize;
     if ((depth != 4 && depth != 8 && depth != 32) || (raster & kRasterHasHeaders) == 0 ||
+        texelBytes == 0 ||
         static_cast<uint64_t>(pixelSize) !=
             static_cast<uint64_t>(texelBytes) + static_cast<uint64_t>(paletteBytes)) {
         SetError(err, "unsupported PlayStation 2 picture form");
+        return false;
+    }
+    size_t entryBytes = 0;
+    if (!PaletteEntryBytes(depth, raster, &entryBytes, err))
+        return false;
+    if (depth == 8 && static_cast<uint64_t>(paletteBytes) < kUploadHeader + 256u * entryBytes) {
+        SetError(err, "8-bit palette is truncated");
         return false;
     }
 
@@ -761,8 +872,8 @@ bool DecodePs2Texture(const uint8_t *fileData,
             SetError(err, "texture palette upload header is truncated");
             return false;
         }
-        if (!ReadPs2Palette(pixels + texelBytes + kUploadHeader, paletteBytes - kUploadHeader, depth, &out->palette,
-                            err)) {
+        if (!ReadPs2Palette(pixels + texelBytes + kUploadHeader, paletteBytes - kUploadHeader, depth, raster,
+                            &out->palette, err)) {
             return false;
         }
     }
@@ -826,10 +937,13 @@ std::vector<uint8_t> ExpandIndexedToBgra(const std::vector<uint8_t> &palette, co
 
 std::vector<uint8_t> PackNibbles(const std::vector<uint8_t> &indices)
 {
-    std::vector<uint8_t> out;
-    out.reserve(indices.size() / 2u);
-    for (size_t i = 0; i + 1 < indices.size(); i += 2)
-        out.push_back(static_cast<uint8_t>((indices[i] & 0x0Fu) | ((indices[i + 1] & 0x0Fu) << 4)));
+    const size_t outSize = (indices.size() + 1u) / 2u;
+    std::vector<uint8_t> out(outSize);
+    for (size_t i = 0; i < outSize; i++) {
+        uint8_t low = indices[i * 2u] & 0x0Fu;
+        uint8_t high = (i * 2u + 1u < indices.size()) ? (indices[i * 2u + 1u] & 0x0Fu) : 0u;
+        out[i] = static_cast<uint8_t>(low | (high << 4));
+    }
     return out;
 }
 
@@ -952,6 +1066,54 @@ void PackD3d9Dictionary(const std::vector<DecodedTexture> &items,
     AppendRwChunk(*out, kRwDictionary, version, dictPayload);
 }
 
+bool BuildValidatedRenames(const std::vector<std::pair<std::string, std::string>> &renames,
+                           const std::set<std::string> &presentLower,
+                           std::map<std::string, std::string> *lowerRenames,
+                           std::string *err)
+{
+    lowerRenames->clear();
+    if (renames.empty())
+        return true;
+
+    std::set<std::string> targetLowerSet;
+    for (const auto &pair : renames) {
+        if (pair.second.find('\0') != std::string::npos) {
+            SetError(err, "rename target contains embedded NUL byte");
+            return false;
+        }
+        std::string oldLower = ToLowerAscii(pair.first);
+        std::string truncated = pair.second.substr(0, std::min<size_t>(pair.second.size(), 31u));
+        (*lowerRenames)[oldLower] = truncated;
+    }
+
+    std::string missing;
+    for (const auto &kv : *lowerRenames) {
+        if (presentLower.find(kv.first) == presentLower.end()) {
+            if (!missing.empty())
+                missing += ", ";
+            missing += kv.first;
+        }
+    }
+    if (!missing.empty()) {
+        SetError(err, "dictionary lacks textures to rename: " + missing);
+        return false;
+    }
+
+    for (const auto &kv : *lowerRenames) {
+        std::string newLower = ToLowerAscii(kv.second);
+        if (newLower != kv.first && presentLower.find(newLower) != presentLower.end() &&
+            lowerRenames->find(newLower) == lowerRenames->end()) {
+            SetError(err, "rename target '" + kv.second + "' collides with existing texture");
+            return false;
+        }
+        if (!targetLowerSet.insert(newLower).second) {
+            SetError(err, "rename target '" + kv.second + "' collides with another rename");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool PostProcessD3d9Txd(std::vector<uint8_t> &txdBytes,
                         const std::vector<std::pair<std::string, std::string>> &renames,
                         const std::vector<std::string> &requiredNames,
@@ -966,11 +1128,7 @@ bool PostProcessD3d9Txd(std::vector<uint8_t> &txdBytes,
         return false;
     }
 
-    std::map<std::string, std::string> lowerRenames;
-    for (const auto &pair : renames)
-        lowerRenames[ToLowerAscii(pair.first)] = pair.second;
-
-    std::set<std::string> presentNames;
+    std::set<std::string> initialNames;
     for (const RwChunk &child : chunks[0].children) {
         if (child.kind != kRwNativeTexture)
             continue;
@@ -990,13 +1148,31 @@ bool PostProcessD3d9Txd(std::vector<uint8_t> &txdBytes,
             SetError(err, "converted texture is not in D3D9 form");
             return false;
         }
+        initialNames.insert(ToLowerAscii(ReadCString(head + 8, 32)));
+    }
+
+    std::map<std::string, std::string> lowerRenames;
+    if (!BuildValidatedRenames(renames, initialNames, &lowerRenames, err))
+        return false;
+
+    std::set<std::string> presentNames;
+    for (const RwChunk &child : chunks[0].children) {
+        if (child.kind != kRwNativeTexture)
+            continue;
+        const RwChunk *texStruct = nullptr;
+        for (const RwChunk &sub : child.children) {
+            if (sub.kind == kRwStruct) {
+                texStruct = &sub;
+                break;
+            }
+        }
+        uint8_t *head = txdBytes.data() + texStruct->dataOffset;
         std::string name = ReadCString(head + 8, 32);
         auto it = lowerRenames.find(ToLowerAscii(name));
         if (it != lowerRenames.end()) {
-            size_t copyLen = std::min<size_t>(it->second.size(), 31);
-            name = it->second.substr(0, copyLen);
+            name = it->second;
             std::memset(head + 8, 0, 32);
-            std::memcpy(head + 8, name.data(), copyLen);
+            std::memcpy(head + 8, name.data(), name.size());
             if (report != nullptr)
                 report->texturesRenamed++;
         }
@@ -1292,6 +1468,21 @@ bool PlanLooseDictionaries(const std::vector<std::string> &discPaths,
         return false;
     }
 
+    std::map<std::string, std::string> seenOutputs;
+    auto addJob = [&](LooseManifestEntry entry) -> bool {
+        std::string key = ToLowerAscii(entry.outputPath);
+        auto existing = seenOutputs.find(key);
+        if (existing != seenOutputs.end()) {
+            plan->clear();
+            SetError(err, "loose output path collision for " + entry.outputPath + ": " +
+                              existing->second + " and " + entry.sourcePath);
+            return false;
+        }
+        seenOutputs[key] = entry.sourcePath;
+        plan->push_back(std::move(entry));
+        return true;
+    };
+
     for (const std::string &discPath : sortedUpper) {
         if (!StartsWith(discPath, "MODELS/") || !EndsWith(discPath, ".TXD"))
             continue;
@@ -1310,7 +1501,8 @@ bool PlanLooseDictionaries(const std::vector<std::string> &discPaths,
             for (const char *req : kRequiredButtonNames)
                 entry.requiredNames.emplace_back(req);
         }
-        plan->push_back(std::move(entry));
+        if (!addJob(std::move(entry)))
+            return false;
     }
 
     LooseManifestEntry grass;
@@ -1319,7 +1511,8 @@ bool PlanLooseDictionaries(const std::vector<std::string> &discPaths,
     grass.sourcePath = "MODELS/PARTICLE.TXD+MODELS/GTA3.IMG";
     grass.outputPath = kGrassOutput;
     grass.plain32 = false;
-    plan->push_back(std::move(grass));
+    if (!addJob(std::move(grass)))
+        return false;
 
     LooseManifestEntry frontend;
     frontend.kind = LooseJobKind::FrontendPc;
@@ -1327,7 +1520,8 @@ bool PlanLooseDictionaries(const std::vector<std::string> &discPaths,
     frontend.sourcePath = "procedural";
     frontend.outputPath = kFrontendPcOutput;
     frontend.plain32 = true;
-    plan->push_back(std::move(frontend));
+    if (!addJob(std::move(frontend)))
+        return false;
     return true;
 }
 
@@ -1539,13 +1733,16 @@ bool ConvertLooseTxdBytes(const uint8_t *data,
 
     LooseTxdReport localReport;
     if (!options.renames.empty()) {
+        std::set<std::string> presentLower;
+        for (const DecodedTexture &item : items)
+            presentLower.insert(ToLowerAscii(item.name));
         std::map<std::string, std::string> lowerRenames;
-        for (const auto &pair : options.renames)
-            lowerRenames[ToLowerAscii(pair.first)] = pair.second;
+        if (!BuildValidatedRenames(options.renames, presentLower, &lowerRenames, err))
+            return false;
         for (DecodedTexture &item : items) {
             auto it = lowerRenames.find(ToLowerAscii(item.name));
             if (it != lowerRenames.end()) {
-                item.name = it->second.substr(0, std::min<size_t>(it->second.size(), 31));
+                item.name = it->second;
                 localReport.texturesRenamed++;
             }
         }

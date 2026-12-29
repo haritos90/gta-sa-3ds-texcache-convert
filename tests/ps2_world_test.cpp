@@ -1808,31 +1808,31 @@ void TestHardening(const std::filesystem::path &work)
         size_t pos = rootOff;
         while (pos < rootOff + SECTOR && iso[pos] != 0)
             pos += iso[pos];
-        while (pos < rootOff + 2030) {
-            // Fill gap with valid dummy "." records so WalkDirectory advances to offset 2030.
+        while (pos < rootOff + 1980) {
+            // Fill gap with valid dummy "." records so WalkDirectory advances near sector end.
             Bytes filler = MakeDiscRecord(Bytes{0}, 17, SECTOR, true);
-            if (pos + filler.size() > rootOff + 2030)
+            if (pos + filler.size() > rootOff + 1980)
                 break;
             std::memcpy(iso.data() + pos, filler.data(), filler.size());
             pos += filler.size();
         }
-        if (pos < rootOff + SECTOR) {
+        CHECK(pos < rootOff + SECTOR);
+        {
             Bytes crossing = MakeDiscRecord(ToBytes("CROSSING_SECTOR_RECORD;1"), 18, 4, false);
-            // Adjust offset so crossing straddles 2048.
             const size_t padLen = (rootOff + SECTOR - 10) - pos;
-            if (padLen >= 34 && padLen <= 254) {
-                iso[pos] = static_cast<uint8_t>(padLen);
-                iso[pos + 25] = 2;
-                iso[pos + 32] = 1;
-                iso[pos + 33] = 0;
-                const size_t crossPos = pos + padLen;
-                iso[crossPos] = static_cast<uint8_t>(crossing.size());
-                const std::filesystem::path crossPath = work / "cross_sector.iso";
-                CHECK(WriteAllBytes(crossPath, iso));
-                Ps2::DiscImage disc;
-                std::string error;
-                CHECK(!disc.Open(crossPath.string(), &error));
-            }
+            CHECK(padLen >= 34 && padLen <= 254);
+            iso[pos] = static_cast<uint8_t>(padLen);
+            iso[pos + 25] = 2;
+            iso[pos + 32] = 1;
+            iso[pos + 33] = 0;
+            const size_t crossPos = pos + padLen;
+            iso[crossPos] = static_cast<uint8_t>(crossing.size());
+            const std::filesystem::path crossPath = work / "cross_sector.iso";
+            CHECK(WriteAllBytes(crossPath, iso));
+            Ps2::DiscImage disc;
+            std::string error;
+            CHECK(!disc.Open(crossPath.string(), &error));
+            CHECK(error.find("malformed directory record") != std::string::npos);
         }
 
         // 2. Overlapping directory extents: DIR_A occupies sectors 18..19 (4096 B), DIR_B starts at sector 19.
@@ -1901,12 +1901,168 @@ void TestHardening(const std::filesystem::path &work)
         // Tag 3 (REF), count 1, address 0x10000000 (0x10000000 * 16 wraps uint32 to 0).
         Put32(wrapMesh, (3u << 28) | 1u);
         Put32(wrapMesh, 0x10000000u);
-        Put32(wrapMesh, 0);
+        Put32(wrapMesh, (0x68u << 24) | (1u << 16) | 0u);  // UNPACK V3_32, count=1, slot=0.
         Put32(wrapMesh, 0);
         Bytes badModel = MakeDiscModel(MakeDiscGeometry({wrapMesh}, Ps2::GEOM_FLAG_TEXTURED));
         Bytes out;
         std::string error;
         CHECK(!Ps2::ConvertModel(badModel.data(), badModel.size(), &out, nullptr, &error));
+        CHECK(error.find("DMA reference") != std::string::npos);
+    }
+
+    // Odd 4-bit mip levels retain their trailing nibble, and HasAlpha scans all mip levels.
+    {
+        Bytes top(16 * 4, 0);
+        Bytes mip1(8 * 2, 0);
+        Bytes mip2(4 * 1, 0);
+        Bytes mip3(2 * 1, 0);
+        Bytes mip4(1, 5);
+        auto alphaFn = [](uint32_t idx) -> uint8_t { return idx == 5 ? 64 : 128; };
+        Bytes src = MakeDiscDictionary({MakeDiscTexture(
+            "mip_alpha", 16, 4, 4,
+            {{16, 4, top}, {16, 4, Bytes(64, 0)}, {16, 4, Bytes(64, 0)}, {16, 4, Bytes(64, 0)},
+             {16, 4, Bytes(64, 5)}},
+            MakeGreyPalette(4, alphaFn), Ps2::RASTER_MIPMAP)});
+        Bytes dst;
+        std::string error;
+        CHECK(Ps2::ConvertDictionary(src.data(), src.size(), &dst, nullptr, false, &error));
+        const auto parsed = ParsePcTextures(dst);
+        CHECK(parsed.size() == 1);
+        CHECK(parsed[0].flags == Ps2::TEXTURE_FLAG_ALPHA);
+        CHECK(parsed[0].raster == (Ps2::RASTER_8888 | Ps2::RASTER_PALETTE_4 | Ps2::RASTER_MIPMAP));
+        CHECK(parsed[0].levels.size() == 5);
+        CHECK(parsed[0].levels[4].size() == 1 && parsed[0].levels[4][0] == 5);
+    }
+
+    // Unknown pixel format and RASTER_888 on PS2 input are rejected; RASTER_1555 palettes decode to RGBA.
+    {
+        Bytes pal1555;
+        for (int i = 0; i < 16; ++i) {
+            const uint16_t v = static_cast<uint16_t>(0x8000u | (i & 31));
+            pal1555.push_back(static_cast<uint8_t>(v & 0xFFu));
+            pal1555.push_back(static_cast<uint8_t>(v >> 8));
+        }
+        Bytes tex1555 = MakeDiscDictionary({MakeDiscTexture(
+            "p1555", 16, 4, 4, {{16, 4, Bytes(64, 1)}}, pal1555, Ps2::RASTER_1555)});
+        Bytes dst;
+        std::string error;
+        CHECK(Ps2::ConvertDictionary(tex1555.data(), tex1555.size(), &dst, nullptr, false, &error));
+        const auto parsed = ParsePcTextures(dst);
+        CHECK(parsed.size() == 1 && parsed[0].palette.size() == 128);
+        CHECK(parsed[0].palette[4] == 8 && parsed[0].palette[7] == 255);
+
+        Bytes badFmt = MakeDiscDictionary(
+            {MakeDiscTexture("bad888", 4, 4, 32, {{4, 4, Bytes(64, 0xFF)}}, {}, Ps2::RASTER_888)});
+        CHECK(!Ps2::ConvertDictionary(badFmt.data(), badFmt.size(), &dst, nullptr, false, &error));
+        Bytes badUnk = MakeDiscDictionary(
+            {MakeDiscTexture("badunk", 4, 4, 32, {{4, 4, Bytes(64, 0xFF)}}, {}, 0x0400u)});
+        CHECK(!Ps2::ConvertDictionary(badUnk.data(), badUnk.size(), &dst, nullptr, false, &error));
+    }
+
+    // BuildBlockOrder rejects non-aligned dimensions, and 32-bit ReadLevel crops by across stride.
+    {
+        std::vector<uint32_t> order;
+        CHECK(!Ps2::BuildBlockOrder(12, 4, &order));
+        CHECK(!Ps2::BuildBlockOrder(16, 2, &order));
+
+        Bytes wide32(4 * 2 * 4, 0);
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                const size_t off = static_cast<size_t>(y * 4 + x) * 4;
+                wide32[off] = static_cast<uint8_t>(x < 2 ? 10 + x + y * 10 : 250);
+                wide32[off + 1] = 20;
+                wide32[off + 2] = 30;
+                wide32[off + 3] = 128;
+            }
+        }
+        Bytes src = MakeDiscDictionary({MakeDiscTexture("crop32", 2, 2, 32, {{4, 2, wide32}})});
+        Bytes dst;
+        std::string error;
+        CHECK(Ps2::ConvertDictionary(src.data(), src.size(), &dst, nullptr, false, &error));
+        const auto parsed = ParsePcTextures(dst);
+        CHECK(parsed.size() == 1 && parsed[0].levels[0].size() == 16);
+        CHECK(parsed[0].levels[0][2] == 10 && parsed[0].levels[0][6] == 11 &&
+              parsed[0].levels[0][10] == 20 && parsed[0].levels[0][14] == 21);
+    }
+
+    // DiscImage rejects PVD root < 17, duplicate paths, control chars, and Archive::Open enforces bounds and real_size.
+    {
+        Bytes badRoot = BuildRawRootIso({});
+        badRoot[16 * SECTOR + 156 + 2] = 16;  // root sector < 17
+        const std::filesystem::path badRootPath = work / "bad_root.iso";
+        CHECK(WriteAllBytes(badRootPath, badRoot));
+        Ps2::DiscImage disc;
+        std::string error;
+        CHECK(!disc.Open(badRootPath.string(), &error));
+
+        Bytes dupIso = BuildRawRootIso({
+            MakeDiscRecord(ToBytes("DUP.BIN;1"), 18, 4, false),
+            MakeDiscRecord(ToBytes("DUP.BIN;1"), 18, 4, false),
+        });
+        const std::filesystem::path dupPath = work / "dup_path.iso";
+        CHECK(WriteAllBytes(dupPath, dupIso));
+        CHECK(!disc.Open(dupPath.string(), &error));
+
+        Bytes ctrlIso = BuildRawRootIso({MakeDiscRecord(Bytes{'A', 1, 'B'}, 18, 4, false)});
+        const std::filesystem::path ctrlPath = work / "ctrl_name.iso";
+        CHECK(WriteAllBytes(ctrlPath, ctrlIso));
+        CHECK(!disc.Open(ctrlPath.string(), &error));
+
+        // ArchiveWriter rejects empty names.
+        Ps2::ArchiveWriter writer;
+        const std::filesystem::path emptyNamePath = work / "empty_name.img";
+        CHECK(writer.Open(emptyNamePath.string(), 1, &error));
+        CHECK(!writer.Add("", ToBytes("x"), &error));
+        writer.Abort();
+
+        // Archive::Open honors real_size override, rejects header overlap, and respects bounded archiveSize.
+        Bytes arch(3 * SECTOR, 0);
+        std::memcpy(arch.data(), "VER2", 4);
+        arch[4] = 1;
+        arch[8] = 1;            // sector 1
+        arch[12] = 1;           // streaming_size = 1
+        arch[14] = 2;           // real_size = 2 (overrides streaming_size)
+        std::memcpy(arch.data() + 16, "a.bin", 5);
+        const std::filesystem::path archPath = work / "bounded.img";
+        CHECK(WriteAllBytes(archPath, arch));
+        Ps2::Archive archive;
+        CHECK(archive.Open(archPath.string(), 0, 3 * SECTOR, &error));
+        CHECK(archive.Entries().size() == 1 && archive.Entries()[0].sectors == 2);
+        Bytes readBuf;
+        CHECK(archive.ReadEntry(archive.Entries()[0], &readBuf, &error));
+        CHECK(readBuf.size() == 2 * SECTOR);
+        // Bounding to 2 sectors rejects reading the 2-sector entry at sector 1.
+        CHECK(archive.Open(archPath.string(), 0, 2 * SECTOR, &error));
+        CHECK(!archive.ReadEntry(archive.Entries()[0], &readBuf, &error));
+
+        arch[8] = 0;  // sector 0 overlaps header/directory
+        const std::filesystem::path ovlArchPath = work / "ovl_arch.img";
+        CHECK(WriteAllBytes(ovlArchPath, arch));
+        CHECK(!archive.Open(ovlArchPath.string(), 0, &error));
+    }
+
+    // DMA_REF resets lastSlot per tag and rejects non-finite skin weights and >16-bit material indices.
+    {
+        Bytes staleRefMesh;
+        // CNT packet unpacking slot 0.
+        Put32(staleRefMesh, (1u << 28) | 1u);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, (0x68u << 24) | (1u << 16) | 0u);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, 0);
+        // REF tag with no unpack in its header must fail instead of reusing stale lastSlot=0.
+        Put32(staleRefMesh, (3u << 28) | 1u);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, 0);
+        Put32(staleRefMesh, 0);
+        Bytes staleModel = MakeDiscModel(MakeDiscGeometry({staleRefMesh}, Ps2::GEOM_FLAG_TEXTURED));
+        Bytes out;
+        std::string error;
+        CHECK(!Ps2::ConvertModel(staleModel.data(), staleModel.size(), &out, nullptr, &error));
+        CHECK(error.find("without an unpack command") != std::string::npos);
     }
 }
 

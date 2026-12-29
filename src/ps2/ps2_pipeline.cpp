@@ -641,13 +641,18 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
 
         std::error_code szEc;
         const uint64_t outSize = fs::file_size(targetPath, szEc);
-        if (!szEc) {
-            if (outSize > FAT32_MAX_FILE_BYTES) {
-                SetError(error, std::string(spec.relPath) + " exceeds the 4 GiB FAT32 file limit");
-                return finishWith(false);
-            }
-            totalBytesWritten += outSize;
+        if (szEc) {
+            fs::remove(targetPath, szEc);
+            SetError(error, std::string("failed to inspect converted archive ") + spec.relPath);
+            return finishWith(false);
         }
+        if (outSize > FAT32_MAX_FILE_BYTES) {
+            std::error_code rmEc;
+            fs::remove(targetPath, rmEc);
+            SetError(error, std::string(spec.relPath) + " exceeds the 4 GiB FAT32 file limit");
+            return finishWith(false);
+        }
+        totalBytesWritten += outSize;
 
         ArchiveStageSummary stageSummary;
         stageSummary.path = spec.relPath;
@@ -676,7 +681,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
     if (!disc.Span("MODELS/GTA3.IMG", &gta3Span, error))
         return finishWith(false);
     Archive gta3Archive;
-    if (!gta3Archive.Open(opts.isoPath, gta3Span.offset, error))
+    if (!gta3Archive.Open(opts.isoPath, gta3Span.offset, gta3Span.size, error))
         return finishWith(false);
     std::unordered_map<std::string, ArchiveEntry> gta3Index;
     gta3Index.reserve(gta3Archive.Entries().size());

@@ -161,6 +161,15 @@ void PrintHelp(FILE *out)
                  TexCacheHost::CACHE_FILE, TexCacheHost::CACHE_FILE, TexCacheHost::CACHE_FILE);
 }
 
+bool IsBlankAscii(const std::string &value)
+{
+    for (unsigned char c : value) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\v' && c != '\f')
+            return false;
+    }
+    return true;
+}
+
 bool ParseEncoderSetting(const char *value, int *outEncoder, std::string *error)
 {
     for (int e = 0; e < TexCache::ENCODER_COUNT; e++) {
@@ -589,16 +598,17 @@ int main(int argc, char **argv)
             if (i + 1 >= argCount)
                 return failUsage("--patches requires a path to JPD_WithPatches.zip or an extracted patches folder");
             const std::string &val = args[++i];
-            if (val.empty())
+            if (IsBlankAscii(val))
                 return failUsage("--patches requires a non-empty path");
             patchesPath = val;
             patchesExplicit = true;
             continue;
         }
         if (std::strncmp(arg, "--patches=", 10) == 0) {
-            if (arg[10] == '\0')
+            const std::string val(arg + 10);
+            if (IsBlankAscii(val))
                 return failUsage("--patches requires a non-empty path");
-            patchesPath = arg + 10;
+            patchesPath = val;
             patchesExplicit = true;
             continue;
         }
@@ -643,16 +653,17 @@ int main(int argc, char **argv)
             if (i + 1 >= argCount)
                 return failUsage("--only requires a source path (e.g. models/gta3.img)");
             const std::string &val = args[++i];
-            if (val.empty())
+            if (IsBlankAscii(val))
                 return failUsage("--only requires a non-empty source path (e.g. models/gta3.img)");
             options.only.push_back(val);
             onlyExplicit = true;
             continue;
         }
         if (std::strncmp(arg, "--only=", 7) == 0) {
-            if (arg[7] == '\0')
+            const std::string val(arg + 7);
+            if (IsBlankAscii(val))
                 return failUsage("--only requires a non-empty source path (e.g. models/gta3.img)");
-            options.only.push_back(arg + 7);
+            options.only.push_back(val);
             onlyExplicit = true;
             continue;
         }
@@ -836,6 +847,12 @@ int main(int argc, char **argv)
                 return failUsage("--prepare-sd and --patches apply only to PC game directories");
             if (onlyExplicit || rebuildExplicit)
                 return failUsage("--only and --rebuild apply only to plain PC 1.0 texture cache builds");
+            bool strippedCacheFile = false;
+            TexCacheHost::NormalizeOutputDirectory(positional[1], &strippedCacheFile);
+            if (strippedCacheFile) {
+                return failUsage(
+                    "output path for PS2 disc conversion must be a directory, not a textures.cache file path");
+            }
             int rc = RunPs2Conversion(console, inputPath, positional[1], options.jobs, options.encoder,
                                       noTexCache, options.verbose, !noProgress, true);
             console.PauseIfStandalone("Press Enter to close...");

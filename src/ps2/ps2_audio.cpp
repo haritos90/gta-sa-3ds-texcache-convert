@@ -44,6 +44,10 @@ constexpr uint32_t STREAM_BATCH_FRAMES = 8;
 constexpr size_t SCRIPT_NULL_SLOTS[5] = {3, 5, 8, 15, 16};
 constexpr uint16_t MIN_STREAM_SAMPLE_RATE = 8000;
 constexpr uint16_t BANK_MAX_SLOTS = 60;
+constexpr uint32_t PS2A_VALID_FLAGS = 0x03u;
+constexpr int32_t PS2A_MAX_BANK_ID = 32767;
+constexpr int32_t PS2A_SCANNER_BANK_SPAN = 5;
+constexpr size_t MAX_AUDIO_PACKS = 256;
 constexpr uint64_t FAT32_MAX_FILE_BYTES = 0xFFFFFFFFULL;
 constexpr int16_t CONTEXT_GLOBAL_PAIN_START = 339;
 constexpr int16_t CONTEXT_GLOBAL_PAIN_END = 359;
@@ -669,8 +673,8 @@ bool ResolveTrackStreamSpec(const uint8_t *header, size_t headerSize, ParsedStre
     const uint64_t adpcmOutBytes64 =
         static_cast<uint64_t>(spec->chBytes) * static_cast<uint64_t>(spec->channels);
     const uint64_t payloadBytes64 = static_cast<uint64_t>(P2AD_HEADER_BYTES) + adpcmOutBytes64;
-    if (payloadBytes64 > std::numeric_limits<uint32_t>::max()) {
-        SetError(error, "stream track payload size overflows uint32");
+    if (payloadBytes64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        SetError(error, "stream track payload size exceeds signed 32-bit offset range");
         return false;
     }
     spec->sampleRate = freqL;
@@ -857,6 +861,20 @@ bool RebuildGenrlPackInternal(const DiscReader &disc, std::mutex *readMutex, con
     std::stable_sort(genrlBanks.begin(), genrlBanks.end(),
                      [](const BankRef &a, const BankRef &b) { return a.offset < b.offset; });
 
+    for (const auto &req : GetGenrlReindexSpecs()) {
+        bool found = false;
+        for (const auto &ref : genrlBanks) {
+            if (ref.bankId == req.bankId) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            SetError(error, "GENRL is missing required bank " + std::to_string(req.bankId));
+            return false;
+        }
+    }
+
     uint64_t genrlPackSize = 0;
     {
         std::unique_lock<std::mutex> lock;
@@ -874,6 +892,8 @@ bool RebuildGenrlPackInternal(const DiscReader &disc, std::mutex *readMutex, con
     std::vector<uint8_t> reindexedHeader;
     std::vector<uint8_t> reindexedPayload;
 
+    uint64_t prevEnd = 0;
+    bool hasPrev = false;
     uint64_t outOffset = 0;
     for (const auto &ref : genrlBanks) {
         if (cancel && cancel->load(std::memory_order_relaxed)) {
@@ -882,11 +902,17 @@ bool RebuildGenrlPackInternal(const DiscReader &disc, std::mutex *readMutex, con
             SetError(error, "cancelled");
             return false;
         }
+        if (hasPrev && static_cast<uint64_t>(ref.offset) < prevEnd) {
+            SetError(error, "GENRL bank " + std::to_string(ref.bankId) + " overlaps previous bank");
+            return false;
+        }
         if (ref.offset > genrlPackSize || BANK_HEADER_BYTES > genrlPackSize - ref.offset ||
             ref.size > genrlPackSize - ref.offset - BANK_HEADER_BYTES) {
             SetError(error, "GENRL bank " + std::to_string(ref.bankId) + " exceeds pack file size");
             return false;
         }
+        prevEnd = static_cast<uint64_t>(ref.offset) + BANK_HEADER_BYTES + ref.size;
+        hasPrev = true;
         const GenrlReindexSpec *spec = FindGenrlReindexSpec(ref.bankId);
         if (!writer && !spec) {
             // Skipping output writes only requires re-indexing banks whose size changes.
@@ -1155,6 +1181,14 @@ bool ValidateSpeechTableStructure(uint16_t plyRows, uint16_t gfdRows, uint16_t c
                 return false;
             }
         }
+        if (row[6] < 0) {
+            SetError(error, "context row " + std::to_string(idx) + " column 6 must be non-negative");
+            return false;
+        }
+        if (row[7] != 0 && row[7] != 1) {
+            SetError(error, "context row " + std::to_string(idx) + " column 7 must be 0 or 1");
+            return false;
+        }
     }
 
     if (bankSoundCounts) {
@@ -1173,9 +1207,9 @@ bool ValidateSpeechTableStructure(uint16_t plyRows, uint16_t gfdRows, uint16_t c
             const uint8_t last = genSpeechLookup[base + 1];
             if (first == 255)
                 continue;
-            if (first > last) {
+            if (first > last || last >= 255u) {
                 SetError(error, "gGenSpeechLookup[" + std::to_string(ctx) + "][" + std::to_string(voice) +
-                                    "] has inverted sound range");
+                                    "] has invalid sound range");
                 return false;
             }
             if (bankSoundCounts) {
@@ -1194,7 +1228,8 @@ bool ValidateSpeechTableStructure(uint16_t plyRows, uint16_t gfdRows, uint16_t c
             const size_t base = (ctx * PLY_SPEECH_VOICES + voice) * 2;
             const int16_t first = plySpeechLookup[base];
             const int16_t last = plySpeechLookup[base + 1];
-            if (!((first == -1 && last == -1) || (first >= 0 && first <= last))) {
+            if (!((first == -1 && last == -1) ||
+                  (first >= 0 && first <= last && last < static_cast<int16_t>(BANK_HEADER_SOUNDS)))) {
                 SetError(error, "gPlySpeechLookup[" + std::to_string(ctx) + "][" + std::to_string(voice) +
                                     "] has invalid sound range");
                 return false;
@@ -1215,7 +1250,8 @@ bool ValidateSpeechTableStructure(uint16_t plyRows, uint16_t gfdRows, uint16_t c
             const size_t base = (ctx * GFD_SPEECH_VOICES + voice) * 2;
             const int16_t first = gfdSpeechLookup[base];
             const int16_t last = gfdSpeechLookup[base + 1];
-            if (!((first == -1 && last == -1) || (first >= 0 && first <= last))) {
+            if (!((first == -1 && last == -1) ||
+                  (first >= 0 && first <= last && last < static_cast<int16_t>(BANK_HEADER_SOUNDS)))) {
                 SetError(error, "gGfdSpeechLookup[" + std::to_string(ctx) + "][" + std::to_string(voice) +
                                     "] has invalid sound range");
                 return false;
@@ -1406,6 +1442,22 @@ std::vector<int16_t> DecodeSpuAdpcm(const uint8_t *data, size_t size, size_t max
     int32_t older = initialOlder;
     for (size_t blockIdx = 0; blockIdx < numBlocks; ++blockIdx) {
         size_t base = blockIdx * ADPCM_BLOCK_BYTES;
+        bool isTerminator = (data[base] == 0x00u && data[base + 1] == 0x07u &&
+                             (data[base + 2] == 0x77u || data[base + 2] == 0x00u));
+        if (isTerminator) {
+            for (size_t byteIdx = 3; byteIdx < ADPCM_BLOCK_BYTES; ++byteIdx) {
+                if (data[base + byteIdx] != data[base + 2]) {
+                    isTerminator = false;
+                    break;
+                }
+            }
+        }
+        if (isTerminator) {
+            old = 0;
+            older = 0;
+            out.insert(out.end(), ADPCM_BLOCK_SAMPLES, 0);
+            continue;
+        }
         uint8_t header = data[base];
         int shift = header & 0x0F;
         if (shift > 12)
@@ -1439,6 +1491,10 @@ std::vector<int16_t> DecodeSpuAdpcm(const uint8_t *data, size_t size, size_t max
 bool DecodeP2adStream(const uint8_t *data, size_t size, DecodedP2adStream *out, size_t startBlock, size_t maxBlocks,
                       std::string *error)
 {
+    if (!data || !out) {
+        SetError(error, "null buffer passed to DecodeP2adStream");
+        return false;
+    }
     if (size < P2AD_HEADER_BYTES) {
         SetError(error, "P2AD payload is shorter than its 16-byte header");
         return false;
@@ -1542,11 +1598,19 @@ std::pair<double, int> PcmCorrelation(const std::vector<int16_t> &samplesA, cons
 
 bool ParseSystemCnfBootFile(const uint8_t *data, size_t size, std::string *bootFile, std::string *error)
 {
+    if (size > 0 && !data) {
+        SetError(error, "null buffer passed to ParseSystemCnfBootFile");
+        return false;
+    }
     return Ps2::ParseSystemCnf(data, size, bootFile, nullptr, nullptr, nullptr, error);
 }
 
 bool ParseElfSegments(const uint8_t *elfData, size_t elfSize, std::vector<ElfSegment> *segments, std::string *error)
 {
+    if (!elfData || !segments) {
+        SetError(error, "null buffer passed to ParseElfSegments");
+        return false;
+    }
     if (elfSize < 52 || elfData[0] != 0x7F || elfData[1] != 'E' || elfData[2] != 'L' || elfData[3] != 'F') {
         SetError(error, "boot executable is not an ELF binary");
         return false;
@@ -1888,7 +1952,7 @@ bool ScanSpeechTables(const uint8_t *elfData, size_t elfSize, SpeechTables *out,
         return false;
     }
     const size_t genSize = GEN_SPEECH_ROWS * GEN_SPEECH_VOICES * 2;
-    if (genOff + genSize > elfSize) {
+    if (genOff > elfSize || genSize > elfSize - genOff) {
         SetError(error, "gGenSpeechLookup extends past end of ELF");
         return false;
     }
@@ -1902,7 +1966,7 @@ bool ScanSpeechTables(const uint8_t *elfData, size_t elfSize, SpeechTables *out,
         return false;
     }
     const size_t plyCount = static_cast<size_t>(plyRows) * PLY_SPEECH_VOICES * 2;
-    if (plyOff + plyCount * 2 > elfSize) {
+    if (plyOff > elfSize || plyCount > (elfSize - plyOff) / 2u) {
         SetError(error, "gPlySpeechLookup extends past end of ELF");
         return false;
     }
@@ -1916,7 +1980,7 @@ bool ScanSpeechTables(const uint8_t *elfData, size_t elfSize, SpeechTables *out,
         return false;
     }
     const size_t gfdCount = static_cast<size_t>(gfdRows) * GFD_SPEECH_VOICES * 2;
-    if (gfdOff + gfdCount * 2 > elfSize) {
+    if (gfdOff > elfSize || gfdCount > (elfSize - gfdOff) / 2u) {
         SetError(error, "gGfdSpeechLookup extends past end of ELF");
         return false;
     }
@@ -2078,12 +2142,15 @@ bool ScanCutsceneTable(const uint8_t *elfData, size_t elfSize, const std::vector
 
     entries->clear();
     size_t pos = tableOff;
+    bool sentinelFound = false;
     while (pos + 8 <= overlaySize) {
         uint32_t ptrVa = ReadU32(overlayData + pos);
         uint32_t trackId = ReadU32(overlayData + pos + 4);
         pos += 8;
-        if (ptrVa == 0 && trackId == 0)
+        if (ptrVa == 0 && trackId == 0) {
+            sentinelFound = true;
             break;
+        }
         uint32_t nameOff = 0;
         if (!VaToFileOffset(segments, ptrVa, &nameOff)) {
             SetError(error, "cutscene entry string pointer falls outside ELF segments");
@@ -2105,6 +2172,10 @@ bool ScanCutsceneTable(const uint8_t *elfData, size_t elfSize, const std::vector
         entries->push_back({std::string(reinterpret_cast<const char *>(elfData + nameOff), nul - nameOff), trackId});
     }
 
+    if (!sentinelFound) {
+        SetError(error, "cutscene track table lacks (0, 0) terminator sentinel");
+        return false;
+    }
     if (entries->empty()) {
         SetError(error, "no cutscene track entries extracted from CUTSCENE overlay");
         return false;
@@ -2153,12 +2224,22 @@ bool BuildCutscenePermutation(const std::vector<CutsceneEntry> &ps2Entries,
 
 bool SerializePs2AudioDat(const Ps2AudioConfig &config, std::vector<uint8_t> *out, std::string *error)
 {
-    if (config.scriptNullBank < 0 || config.scannerBankBase < 0) {
-        SetError(error, "PS2AUDIO.DAT bank base indices must be non-negative");
+    if (!out) {
+        SetError(error, "output buffer is null");
+        return false;
+    }
+    if ((config.flags & ~PS2A_VALID_FLAGS) != 0) {
+        SetError(error, "PS2AUDIO.DAT contains unknown flag bits");
+        return false;
+    }
+    if (config.scriptNullBank < 0 || config.scriptNullBank > PS2A_MAX_BANK_ID ||
+        config.scannerBankBase < 0 ||
+        config.scannerBankBase > PS2A_MAX_BANK_ID - PS2A_SCANNER_BANK_SPAN) {
+        SetError(error, "PS2AUDIO.DAT bank base indices are out of valid range");
         return false;
     }
     for (int32_t bank : config.scriptBanksLookup) {
-        if (bank < -1) {
+        if (bank < -1 || bank > PS2A_MAX_BANK_ID) {
             SetError(error, "PS2AUDIO.DAT scriptBanksLookup contains invalid bank index");
             return false;
         }
@@ -2196,15 +2277,14 @@ bool SerializePs2AudioDat(const Ps2AudioConfig &config, std::vector<uint8_t> *ou
         return false;
     }
 
-    std::vector<int16_t> removedSorted = config.removedCtxIds;
-    std::sort(removedSorted.begin(), removedSorted.end());
+    const std::vector<int16_t> &removedSorted = config.removedCtxIds;
     for (size_t i = 0; i < removedSorted.size(); ++i) {
         if (removedSorted[i] < 0 || static_cast<uint32_t>(removedSorted[i]) >= expandedRows) {
             SetError(error, "PS2AUDIO.DAT removed context id out of bounds");
             return false;
         }
-        if (i > 0 && removedSorted[i] == removedSorted[i - 1]) {
-            SetError(error, "PS2AUDIO.DAT removedCtxIds contains duplicate entry");
+        if (i > 0 && removedSorted[i] <= removedSorted[i - 1]) {
+            SetError(error, "PS2AUDIO.DAT removedCtxIds must be strictly sorted and unique");
             return false;
         }
     }
@@ -2249,6 +2329,10 @@ bool SerializePs2AudioDat(const Ps2AudioConfig &config, std::vector<uint8_t> *ou
 
 bool ParsePs2AudioDat(const uint8_t *data, size_t size, Ps2AudioConfig *out, std::string *error)
 {
+    if (!data || !out) {
+        SetError(error, "null buffer passed to ParsePs2AudioDat");
+        return false;
+    }
     if (size < PS2A_HEADER_BYTES) {
         SetError(error, "PS2AUDIO.DAT is shorter than its 32-byte header");
         return false;
@@ -2275,8 +2359,13 @@ bool ParsePs2AudioDat(const uint8_t *data, size_t size, Ps2AudioConfig *out, std
         SetError(error, "non-zero reserved field " + std::to_string(reserved) + " in PS2AUDIO.DAT");
         return false;
     }
-    if (scriptNullBank < 0 || scannerBankBase < 0) {
-        SetError(error, "PS2AUDIO.DAT bank base indices must be non-negative");
+    if ((flags & ~PS2A_VALID_FLAGS) != 0) {
+        SetError(error, "PS2AUDIO.DAT contains unknown flag bits");
+        return false;
+    }
+    if (scriptNullBank < 0 || scriptNullBank > PS2A_MAX_BANK_ID || scannerBankBase < 0 ||
+        scannerBankBase > PS2A_MAX_BANK_ID - PS2A_SCANNER_BANK_SPAN) {
+        SetError(error, "PS2AUDIO.DAT bank base indices are out of valid range");
         return false;
     }
     if (removedCtxCount > PS2A_MAX_REMOVED_CTX) {
@@ -2326,7 +2415,7 @@ bool ParsePs2AudioDat(const uint8_t *data, size_t size, Ps2AudioConfig *out, std
     std::array<int32_t, SCRIPT_BANKS_COUNT> scriptBanks{};
     for (size_t i = 0; i < SCRIPT_BANKS_COUNT; ++i) {
         scriptBanks[i] = ReadI32(data + pos + i * 4);
-        if (scriptBanks[i] < -1) {
+        if (scriptBanks[i] < -1 || scriptBanks[i] > PS2A_MAX_BANK_ID) {
             SetError(error, "PS2AUDIO.DAT scriptBanksLookup contains invalid bank index");
             return false;
         }
@@ -2374,6 +2463,10 @@ bool ParsePs2AudioDat(const uint8_t *data, size_t size, Ps2AudioConfig *out, std
 bool ConvertBankSlotData(const uint8_t *ps2Data, size_t ps2Size, const std::map<uint32_t, uint32_t> &minSlotSizes,
                          std::vector<uint8_t> *out, std::string *error)
 {
+    if (!ps2Data || !out) {
+        SetError(error, "null buffer passed to ConvertBankSlotData");
+        return false;
+    }
     if (ps2Size < 2) {
         SetError(error, "BANKSLOT.DAT is truncated");
         return false;
@@ -2424,6 +2517,10 @@ bool ConvertBankSlotData(const uint8_t *ps2Data, size_t ps2Size, const std::map<
 
 bool ConvertEventVolData(const uint8_t *ps2Data, size_t ps2Size, std::vector<uint8_t> *out, std::string *error)
 {
+    if (!ps2Data || !out) {
+        SetError(error, "null buffer passed to ConvertEventVolData");
+        return false;
+    }
     if (ps2Size < EVENT_VOL_SIZE) {
         SetError(error, "EVENTVOL.DAT size " + std::to_string(ps2Size) + " < required " +
                             std::to_string(EVENT_VOL_SIZE));
@@ -2436,6 +2533,10 @@ bool ConvertEventVolData(const uint8_t *ps2Data, size_t ps2Size, std::vector<uin
 bool ParsePackNames(const uint8_t *rawData, size_t rawSize, size_t entrySize, std::vector<std::string> *names,
                     std::string *error)
 {
+    if (!rawData || !names) {
+        SetError(error, "null buffer passed to ParsePackNames");
+        return false;
+    }
     if (entrySize < 9 || rawSize == 0 || (rawSize % entrySize) != 0) {
         SetError(error, "pack table size " + std::to_string(rawSize) + " is not a multiple of " +
                             std::to_string(entrySize));
@@ -2448,11 +2549,11 @@ bool ParsePackNames(const uint8_t *rawData, size_t rawSize, size_t entrySize, st
         size_t len = 0;
         while (len < 9 && rawData[off + len] != 0)
             ++len;
-        std::string rawName = TrimAscii(std::string(reinterpret_cast<const char *>(rawData + off), len));
-        std::string upper = ToUpperAscii(rawName);
-        if (EndsWith(upper, "01.PAK"))
+        std::string rawName =
+            ToUpperAscii(TrimAscii(std::string(reinterpret_cast<const char *>(rawData + off), len)));
+        if (EndsWith(rawName, "01.PAK"))
             rawName.resize(rawName.size() - 6);
-        else if (EndsWith(upper, ".PAK"))
+        else if (EndsWith(rawName, ".PAK"))
             rawName.resize(rawName.size() - 4);
         if (rawName.empty() || rawName.size() > 8) {
             SetError(error, "invalid pack name '" + rawName + "' at offset " + std::to_string(off));
@@ -2464,7 +2565,7 @@ bool ParsePackNames(const uint8_t *rawData, size_t rawSize, size_t entrySize, st
                 return false;
             }
         }
-        if (!seenUpper.insert(ToUpperAscii(rawName)).second) {
+        if (!seenUpper.insert(rawName).second) {
             SetError(error, "duplicate pack name '" + rawName + "' at offset " + std::to_string(off));
             return false;
         }
@@ -2502,6 +2603,10 @@ bool SerializeStrmPaksDat(const std::vector<std::string> &packNames, std::vector
 bool ParseLookupTable(const uint8_t *rawData, size_t rawSize, const char *label, std::vector<LookupEntry> *entries,
                       std::string *error)
 {
+    if (!rawData || !entries) {
+        SetError(error, "null buffer passed to ParseLookupTable");
+        return false;
+    }
     if (rawSize == 0 || (rawSize % LOOKUP_ENTRY_BYTES) != 0) {
         SetError(error, std::string(label) + " size " + std::to_string(rawSize) + " is not a multiple of 12");
         return false;
@@ -2532,6 +2637,10 @@ bool ReindexSfxBank(const uint8_t *bankHeader, size_t headerSize, const uint8_t 
                     const std::vector<int> &indexMap, int expectedPs2Sounds, std::vector<uint8_t> *outHeader,
                     std::vector<uint8_t> *outPayload, std::string *error)
 {
+    if (!bankHeader || (payloadSize > 0 && !bankPayload) || !outHeader || !outPayload) {
+        SetError(error, "null buffer passed to ReindexSfxBank");
+        return false;
+    }
     if (headerSize != BANK_HEADER_BYTES) {
         SetError(error, "bank header size " + std::to_string(headerSize) + " != " + std::to_string(BANK_HEADER_BYTES));
         return false;
@@ -2578,6 +2687,21 @@ bool ReindexSfxBank(const uint8_t *bankHeader, size_t headerSize, const uint8_t 
         if (ps2Sounds[idx].startOff < 0 || endOff < ps2Sounds[idx].startOff ||
             static_cast<size_t>(endOff) > payloadSize) {
             SetError(error, "invalid PS2 sound " + std::to_string(idx) + " byte range in payload");
+            return false;
+        }
+        const size_t sndLen = static_cast<size_t>(endOff - ps2Sounds[idx].startOff);
+        if ((sndLen % ADPCM_BLOCK_BYTES) != 0) {
+            SetError(error, "PS2 sound " + std::to_string(idx) + " length is not 16-byte ADPCM aligned");
+            return false;
+        }
+        if (ps2Sounds[idx].freq == 0) {
+            SetError(error, "PS2 sound " + std::to_string(idx) + " has zero sample rate");
+            return false;
+        }
+        const int32_t loopOff = ps2Sounds[idx].loopOff;
+        if (loopOff != -1 &&
+            (loopOff < 0 || static_cast<size_t>(loopOff) >= sndLen || (loopOff % ADPCM_BLOCK_BYTES) != 0)) {
+            SetError(error, "PS2 sound " + std::to_string(idx) + " has invalid loop offset");
             return false;
         }
         ps2Sounds[idx].endOff = endOff;
@@ -3006,6 +3130,10 @@ bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summa
         return false;
     if (!ParsePackNames(strmPaksRaw.data(), strmPaksRaw.size(), STRM_PAK_ENTRY_BYTES, &strmPackNames, error))
         return false;
+    if (sfxPackNames.size() > MAX_AUDIO_PACKS || strmPackNames.size() > MAX_AUDIO_PACKS) {
+        SetError(error, "audio pack table exceeds 256-entry uint8 index limit");
+        return false;
+    }
     if (!ParseLookupTable(bankLkupRaw.data(), bankLkupRaw.size(), "BANKLKUP.DAT", &bankEntries, error))
         return false;
     if (!ParseLookupTable(trakLkupRaw.data(), trakLkupRaw.size(), "TRAKLKUP.DAT", &trakEntries, error))
@@ -3232,6 +3360,8 @@ bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summa
                 const auto &packTracks = tracksByPack[job.packIdx];
                 auto &updates = strmUpdatedTracks[job.packIdx];
                 updates.reserve(packTracks.size());
+                uint64_t prevTrackEnd = 0;
+                bool hasPrevTrack = false;
                 uint64_t outOffset = 0;
                 uint32_t convertedCount = 0;
 
@@ -3242,11 +3372,19 @@ bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summa
                         recordFailure("cancelled", true);
                         return;
                     }
+                    if (hasPrevTrack && static_cast<uint64_t>(tr.offset) < prevTrackEnd) {
+                        recordFailure("stream track " + std::to_string(tr.trackId) +
+                                          " overlaps previous track in " + job.discPath,
+                                      false);
+                        return;
+                    }
                     if (tr.offset > job.discSize || TRACK_HEADER_BYTES > job.discSize - tr.offset ||
                         tr.size > job.discSize - tr.offset - TRACK_HEADER_BYTES) {
                         recordFailure("stream track " + std::to_string(tr.trackId) + " exceeds " + job.discPath, false);
                         return;
                     }
+                    prevTrackEnd = static_cast<uint64_t>(tr.offset) + TRACK_HEADER_BYTES + tr.size;
+                    hasPrevTrack = true;
                     if (outOffset > std::numeric_limits<uint32_t>::max()) {
                         recordFailure("converted stream pack " + job.name + " exceeds 32-bit offset range", false);
                         return;
@@ -3259,8 +3397,9 @@ bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summa
                         return;
                     }
                     const uint64_t nextOffset = outOffset + static_cast<uint64_t>(TRACK_HEADER_BYTES) + payloadBytes;
-                    if (nextOffset > FAT32_MAX_FILE_BYTES) {
-                        recordFailure("converted stream pack " + job.name + " exceeds 4 GiB FAT32 file limit", false);
+                    if (nextOffset > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                        recordFailure("converted stream pack " + job.name + " exceeds signed 32-bit offset range",
+                                      false);
                         return;
                     }
                     updates.push_back(
@@ -3342,13 +3481,18 @@ bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summa
             localSummary.sfxSizes[sfxPackNames[p]] = sfxOutSizes[p];
     }
 
+    const bool fullStreams = (selectedStreams.size() == strmPackNames.size());
+    const bool partialStreams = options.convertStreams && !fullStreams;
+
     std::vector<LookupEntry> finalTrakEntries = convertedTrakEntries;
-    for (const auto &kv : meta.cutscenePermutation) {
-        if (kv.first >= finalTrakEntries.size() || kv.second >= convertedTrakEntries.size()) {
-            SetError(error, "cutscene permutation index out of TRAKLKUP.DAT bounds");
-            return false;
+    if (fullStreams) {
+        for (const auto &kv : meta.cutscenePermutation) {
+            if (kv.first >= finalTrakEntries.size() || kv.second >= convertedTrakEntries.size()) {
+                SetError(error, "cutscene permutation index out of TRAKLKUP.DAT bounds");
+                return false;
+            }
+            finalTrakEntries[kv.first] = convertedTrakEntries[kv.second];
         }
-        finalTrakEntries[kv.first] = convertedTrakEntries[kv.second];
     }
 
     std::map<uint32_t, uint32_t> minSlotSizes;
@@ -3393,6 +3537,8 @@ bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summa
         {"PS2AUDIO.DAT", &ps2AudioBytes},
     };
     for (const auto &cf : configFiles) {
+        if (partialStreams && std::strcmp(cf.first, "TrakLkup.dat") == 0)
+            continue;
         if (options.cancel && options.cancel->load(std::memory_order_relaxed))
             return failCancelled();
         if (!WriteWholeFile(PathUtil::SafePathString(cfgDir / cf.first), cf.second->data(), cf.second->size(), error))

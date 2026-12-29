@@ -39,7 +39,7 @@ inline bool Utf8ToWide(const std::string &utf8, std::wstring *out)
     std::wstring wide(static_cast<size_t>(wideLen), L'\0');
     const int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
                                             static_cast<int>(utf8.size()), &wide[0], wideLen);
-    if (written <= 0)
+    if (written != wideLen)
         return false;
     *out = std::move(wide);
     return true;
@@ -62,7 +62,7 @@ inline bool WideToUtf8(const wchar_t *wide, size_t wideLen, std::string *out)
     std::string utf8(static_cast<size_t>(utf8Len), '\0');
     const int written = WideCharToMultiByte(CP_UTF8, flags, wide, static_cast<int>(wideLen),
                                             &utf8[0], utf8Len, nullptr, nullptr);
-    if (written <= 0)
+    if (written != utf8Len)
         return false;
     *out = std::move(utf8);
     return true;
@@ -81,13 +81,9 @@ inline std::filesystem::path PathFromUtf8(const std::string &utf8)
     if (utf8.empty())
         return std::filesystem::path();
     std::wstring wide;
-    if (Utf8ToWide(utf8, &wide))
-        return std::filesystem::path(std::move(wide));
-    try {
-        return std::filesystem::u8path(utf8);
-    } catch (...) {
+    if (!Utf8ToWide(utf8, &wide))
         return std::filesystem::path();
-    }
+    return std::filesystem::path(std::move(wide));
 #else
     return std::filesystem::path(utf8);
 #endif
@@ -98,8 +94,13 @@ inline bool PathToUtf8NoThrow(const std::filesystem::path &path, std::string *ou
     if (!out)
         return false;
 #ifdef _WIN32
-    const std::wstring &native = path.native();
-    return WideToUtf8(native.data(), native.size(), out);
+    try {
+        const std::wstring &native = path.native();
+        return WideToUtf8(native.data(), native.size(), out);
+    } catch (...) {
+        out->clear();
+        return false;
+    }
 #else
     try {
         *out = path.string();
@@ -144,7 +145,7 @@ inline std::string SafePathString(const std::filesystem::path &path)
 
 inline FILE *OpenFileUtf8(const std::string &path, const char *mode)
 {
-    if (path.empty() || !mode || path.find('\0') != std::string::npos) {
+    if (path.empty() || !mode || mode[0] == '\0' || path.find('\0') != std::string::npos) {
         errno = EINVAL;
         return nullptr;
     }
@@ -172,13 +173,17 @@ inline FILE *OpenFileUtf8(const std::string &path, const char *mode)
 
 inline bool RemoveFileUtf8(const std::string &path)
 {
-    if (path.empty())
+    if (path.empty() || path.find('\0') != std::string::npos)
         return false;
-    std::error_code ec;
-    const std::filesystem::path fsPath = PathFromUtf8(path);
-    if (fsPath.empty())
+    try {
+        std::error_code ec;
+        const std::filesystem::path fsPath = PathFromUtf8(path);
+        if (fsPath.empty())
+            return false;
+        return std::filesystem::remove(fsPath, ec) && !ec;
+    } catch (...) {
         return false;
-    return std::filesystem::remove(fsPath, ec) && !ec;
+    }
 }
 
 }  // namespace PathUtil

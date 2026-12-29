@@ -948,7 +948,14 @@ Bytes BuildSyntheticFullPs2Iso(const fs::path &tmpDir, const std::string &bootFi
     const std::vector<std::string> strmNames = {"CUTSCENE"};
     const Bytes oneTrack = MakeMonoTrack(2);
     const uint32_t oneTrackPayload = static_cast<uint32_t>(oneTrack.size() - Ps2Audio::TRACK_HEADER_BYTES);
-    std::vector<Ps2Audio::LookupEntry> trakEntries(minTracks, {0, 0, oneTrackPayload});
+    Bytes allTracks;
+    allTracks.reserve(oneTrack.size() * minTracks);
+    std::vector<Ps2Audio::LookupEntry> trakEntries;
+    trakEntries.reserve(minTracks);
+    for (uint32_t t = 0; t < minTracks; ++t) {
+        trakEntries.push_back({0, static_cast<uint32_t>(allTracks.size()), oneTrackPayload});
+        allTracks.insert(allTracks.end(), oneTrack.begin(), oneTrack.end());
+    }
 
     std::string err;
     Bytes pakFilesDat;
@@ -962,7 +969,7 @@ Bytes BuildSyntheticFullPs2Iso(const fs::path &tmpDir, const std::string &bootFi
     files["AUDIO/CONFIG/BANKSLOT.DAT"] = bankSlot;
     files["AUDIO/CONFIG/TRAKLKUP.DAT"] = Ps2Audio::SerializeLookupTable(trakEntries);
     files["AUDIO/CONFIG/EVENTVOL.DAT"] = eventVol;
-    files["AUDIO/STREAMS/CUTSCENE.PAK"] = oneTrack;
+    files["AUDIO/STREAMS/CUTSCENE.PAK"] = allTracks;
     for (const auto &kv : sfxBytes)
         files["AUDIO/SFX/" + kv.first + "01.PAK"] = kv.second;
 
@@ -1342,9 +1349,9 @@ void TestRealDiscFixedHashes(const fs::path &workDir)
     };
     const DiscFixture fixtures[] = {
         {"GTASA_TEST_PS2_USA_ISO", "SLUS-20946", "usa-real", 273,
-         "fbae6515a051d32992bcad188dc4d9f63b45f0656646c2287d24b33492a0e813"},
+         "9d33bff720714cebe17fe6c440b774cd32b71d96557b2e6623464633500bad6b"},
         {"GTASA_TEST_PS2_PAL_ISO", "SLES-52541", "pal-real", 277,
-         "0c7d76e923d170c882a6a4fefe15631c808d03fa582d77eba533c6d208f89cbf"},
+         "704cef5e231a2bee889a20657dd32cb7c60d01aad58b4aa4885f0f0369df5885"},
     };
     for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i) {
         const char *isoEnv = std::getenv(fixtures[i].envVar);

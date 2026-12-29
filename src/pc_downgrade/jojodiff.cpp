@@ -549,6 +549,7 @@ bool FileRandomReader::Seek(int64_t offset, SeekOrigin origin, int64_t *newPos, 
     }
     int64_t target = base + offset;
     std::clearerr(file_);
+    errno = 0;
     if (!SeekFile64(file_, target, SEEK_SET)) {
         const int err = errno;
         SetError(error, "jojodiff: seek " + path_ + ": " + std::generic_category().message(err));

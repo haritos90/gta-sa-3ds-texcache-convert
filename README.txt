@@ -7,7 +7,7 @@ Prepares ready-to-copy Nintendo 3DS SD card files on Windows, macOS, or Linux fr
 
 Source folders and .iso files are read-only and never modified.
 
-Easiest way (interactive mode - zero command syntax):
+Interactive mode (no command syntax):
 - Windows: Extract the entire ZIP first (right-click -> Extract All...), then
   double-click texcache-convert.exe (or drag a PC folder or PS2 .iso onto it).
   If Windows SmartScreen appears, choose More info -> Run anyway.

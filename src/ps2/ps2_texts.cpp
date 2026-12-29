@@ -1533,14 +1533,32 @@ bool MatchActionFollow(const uint8_t *data, size_t size, size_t start, std::stri
     return true;
 }
 
+bool MatchActionFollowAny(const uint8_t *data, size_t size, size_t start, std::string *action,
+                          size_t *endPos)
+{
+    if (start >= size || data[start] != '~')
+        return false;
+    const uint8_t *closePtr =
+        static_cast<const uint8_t *>(std::memchr(data + start + 1, '~', size - (start + 1)));
+    if (closePtr == nullptr)
+        return false;
+    size_t closePos = static_cast<size_t>(closePtr - data);
+    if (closePos == start + 1)
+        return false;
+    action->assign(reinterpret_cast<const char *>(data + start + 1), closePos - (start + 1));
+    *endPos = closePos + 1;
+    return true;
+}
+
 bool IsKPrefixToken(const uint8_t *data, size_t len)
 {
     return len == 3 && data[0] == '~' && (data[1] == 'k' || data[1] == 'K') && data[2] == '~';
 }
 
-bool IsLowerKPrefixToken(const uint8_t *data, size_t len)
+bool IsUnknownActionFollow(uint8_t kChar, const std::string &action)
 {
-    return len == 3 && data[0] == '~' && data[1] == 'k' && data[2] == '~';
+    // Treat lowercase ~k~, underscores, or multi-char tokens after ~K~ as action names.
+    return kChar == 'k' || action.size() >= 2u || action.find('_') != std::string::npos;
 }
 
 }  // namespace
@@ -1759,6 +1777,7 @@ bool ReadGxt(const uint8_t *data, size_t size, GxtArchive *out, std::string *err
         SetError(err, "TABL chunk exceeds file length");
         return false;
     }
+    size_t tablEnd = tablEntriesStart + tablSize;
 
     std::map<std::string, size_t> tableIndices;
     for (size_t index = 0; index < tableCount; index++) {
@@ -1766,8 +1785,20 @@ bool ReadGxt(const uint8_t *data, size_t size, GxtArchive *out, std::string *err
         std::string name;
         if (!ParseAsciiName8(data + entryPos, &name, err))
             return false;
+        if (name.empty() || name.size() > kGxtMaxTableName) {
+            SetError(err, "invalid GXT table name '" + name + "'");
+            return false;
+        }
+        if (tableIndices.find(name) != tableIndices.end()) {
+            SetError(err, "duplicate GXT table '" + name + "'");
+            return false;
+        }
         uint32_t offset = ReadLe32(data + entryPos + 8);
         size_t cursor = offset;
+        if (cursor < tablEnd) {
+            SetError(err, "table " + name + " offset overlaps header/TABL");
+            return false;
+        }
 
         if (name != "MAIN") {
             if (cursor > size || size - cursor < 8) {
@@ -1828,16 +1859,15 @@ bool ReadGxt(const uint8_t *data, size_t size, GxtArchive *out, std::string *err
                 SetError(err, "unterminated string in table " + name + " for key " + Hex32(keyCrc));
                 return false;
             }
+            if (table.entries.find(keyCrc) != table.entries.end()) {
+                SetError(err, "duplicate key " + Hex32(keyCrc) + " in table " + name);
+                return false;
+            }
             table.entries[keyCrc].assign(data + absStart, nul);
         }
 
-        auto existing = tableIndices.find(name);
-        if (existing != tableIndices.end()) {
-            out->tables[existing->second] = std::move(table);
-        } else {
-            tableIndices[name] = out->tables.size();
-            out->tables.push_back(std::move(table));
-        }
+        tableIndices[name] = out->tables.size();
+        out->tables.push_back(std::move(table));
     }
 
     if (tableIndices.find("MAIN") == tableIndices.end()) {
@@ -1933,8 +1963,9 @@ bool WriteGxt(const GxtArchive &archive, std::vector<uint8_t> *out, std::string 
         if (table->name != "MAIN")
             body.insert(body.end(), rawName, rawName + 8);
 
-        if (static_cast<uint64_t>(table->entries.size()) > kMaxU32 / 8u) {
-            SetError(err, "GXT TKEY chunk exceeds 32-bit size for table '" + table->name + "'");
+        if (table->entries.size() > kGxtMaxTableEntries) {
+            SetError(err, "GXT table '" + table->name + "' entry count exceeds engine limit " +
+                              std::to_string(kGxtMaxTableEntries));
             return false;
         }
         std::vector<uint8_t> tkey;
@@ -2003,13 +2034,20 @@ std::vector<std::string> FindPs2ButtonTokens(const uint8_t *data, size_t size)
         size_t tokLen = closePos - pos + 1;
         size_t matchEnd = closePos + 1;
 
-        if (IsLowerKPrefixToken(data + pos, tokLen)) {
+        if (IsKPrefixToken(data + pos, tokLen)) {
             std::string action;
             size_t followEnd = 0;
-            if (MatchActionFollow(data, size, matchEnd, &action, &followEnd) &&
-                IsValidControllerAction(action)) {
-                pos = followEnd;
-                continue;
+            if (MatchActionFollowAny(data, size, matchEnd, &action, &followEnd)) {
+                if (IsValidControllerAction(action)) {
+                    if (data[pos + 1] == 'k') {
+                        pos = followEnd;
+                        continue;
+                    }
+                } else if (IsUnknownActionFollow(data[pos + 1], action)) {
+                    found.emplace_back(reinterpret_cast<const char *>(data + pos), followEnd - pos);
+                    pos = followEnd;
+                    continue;
+                }
             }
         }
         if (IsPs2ButtonToken(data + pos, tokLen))
@@ -2101,19 +2139,25 @@ std::vector<uint8_t> RemapPs2Tokens(const std::string &tableName,
         if (IsKPrefixToken(data + tildePos, tokLen)) {
             std::string action;
             size_t followEnd = 0;
-            if (MatchActionFollow(data, size, matchEnd, &action, &followEnd) &&
-                IsValidControllerAction(action)) {
-                if (data[tildePos + 1] == 'K') {
-                    const uint8_t lowerK[3] = {'~', 'k', '~'};
-                    out.insert(out.end(), lowerK, lowerK + 3);
-                    out.insert(out.end(), data + matchEnd, data + followEnd);
-                    if (replacements != nullptr)
-                        replacements->emplace_back("~K~", action);
-                } else {
-                    out.insert(out.end(), data + tildePos, data + followEnd);
+            if (MatchActionFollowAny(data, size, matchEnd, &action, &followEnd)) {
+                if (IsValidControllerAction(action)) {
+                    if (data[tildePos + 1] == 'K') {
+                        const uint8_t lowerK[3] = {'~', 'k', '~'};
+                        out.insert(out.end(), lowerK, lowerK + 3);
+                        out.insert(out.end(), data + matchEnd, data + followEnd);
+                        if (replacements != nullptr)
+                            replacements->emplace_back("~K~", action);
+                    } else {
+                        out.insert(out.end(), data + tildePos, data + followEnd);
+                    }
+                    pos = followEnd;
+                    continue;
                 }
-                pos = followEnd;
-                continue;
+                if (IsUnknownActionFollow(data[tildePos + 1], action)) {
+                    out.insert(out.end(), data + tildePos, data + followEnd);
+                    pos = followEnd;
+                    continue;
+                }
             }
         }
 

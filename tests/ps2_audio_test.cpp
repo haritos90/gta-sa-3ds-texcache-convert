@@ -663,7 +663,8 @@ void TestBankSlotAndGenrl()
         Bytes data = block;
         if (sndIdx % 2 == 1)
             data.insert(data.end(), block.begin(), block.end());
-        return {data, (sndIdx % 3 == 0) ? 16 : -1, static_cast<uint16_t>(10000 + sndIdx * 50),
+        return {data, (sndIdx % 3 == 0) ? ((data.size() > 16) ? 16 : 0) : -1,
+                static_cast<uint16_t>(10000 + sndIdx * 50),
                 static_cast<int16_t>((sndIdx * 17) % 1000)};
     };
 
@@ -1393,6 +1394,115 @@ void TestAudioHardening()
                                                  Ps2Audio::PS2A_FLAG_SFX_ADPCM | Ps2Audio::PS2A_FLAG_STREAMS_ADPCM,
                                                  nullptr, nullptr, nullptr, &err, &cancel));
         CHECK(err.find("cancelled") != std::string::npos);
+    }
+
+    // PS2AUDIO.DAT validation enforces flags, bank ID bounds, speech lookup limits, context columns, and sorted removed IDs.
+    {
+        Ps2Audio::Ps2AudioConfig baseCfg;
+        baseCfg.flags = Ps2Audio::PS2A_FLAG_SFX_ADPCM | Ps2Audio::PS2A_FLAG_STREAMS_ADPCM;
+        baseCfg.scriptNullBank = 10;
+        baseCfg.scannerBankBase = 20;
+        baseCfg.scriptBanksLookup.fill(-1);
+        baseCfg.genSpeechLookup.assign(Ps2Audio::GEN_SPEECH_ROWS * Ps2Audio::GEN_SPEECH_VOICES * 2, 255);
+        // Retail sentinel (255, 6) stays valid.
+        baseCfg.genSpeechLookup[(20 * Ps2Audio::GEN_SPEECH_VOICES + 106) * 2] = 255;
+        baseCfg.genSpeechLookup[(20 * Ps2Audio::GEN_SPEECH_VOICES + 106) * 2 + 1] = 6;
+        baseCfg.plyRows = 1;
+        baseCfg.plySpeechLookup.assign(Ps2Audio::PLY_SPEECH_VOICES * 2, -1);
+        baseCfg.gfdRows = 1;
+        baseCfg.gfdSpeechLookup.assign(Ps2Audio::GFD_SPEECH_VOICES * 2, -1);
+        baseCfg.ctxRows = 1;
+        baseCfg.speechContextLookup = {{0, 0, -1, -1, -1, -1, 7000, 0}};
+
+        Bytes dat;
+        CHECK(Ps2Audio::SerializePs2AudioDat(baseCfg, &dat, &err));
+        Ps2Audio::Ps2AudioConfig parsed;
+        CHECK(Ps2Audio::ParsePs2AudioDat(dat.data(), dat.size(), &parsed, &err));
+
+        auto bad = baseCfg;
+        bad.flags = 0x04u;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.scriptNullBank = 32768;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.scannerBankBase = 32763;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.scriptBanksLookup[0] = 32768;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.genSpeechLookup[0] = 0;
+        bad.genSpeechLookup[1] = 255;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.plySpeechLookup[0] = 0;
+        bad.plySpeechLookup[1] = 400;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.gfdSpeechLookup[0] = 0;
+        bad.gfdSpeechLookup[1] = 400;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.speechContextLookup[0][6] = -1;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.speechContextLookup[0][7] = 2;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+        bad = baseCfg;
+        bad.ctxRows = 3;
+        bad.speechContextLookup = {
+            {0, -1, -1, -1, -1, -1, 7000, 0},
+            {1, -1, -1, -1, -1, -1, 7000, 0},
+            {2, -1, -1, -1, -1, -1, 7000, 0},
+        };
+        bad.removedCtxIds = {2, 1};
+        CHECK(!Ps2Audio::SerializePs2AudioDat(bad, &dat, &err));
+    }
+
+    // ReindexSfxBank enforces 16-byte alignment, freq > 0, and valid loopOff; ParsePackNames uppercases.
+    {
+        Bytes hdr(Ps2Audio::BANK_HEADER_BYTES, 0);
+        WriteU16(hdr.data(), 1);
+        WriteI32(hdr.data() + 4, 0);
+        WriteI32(hdr.data() + 8, -1);
+        WriteU16(hdr.data() + 12, 22050);
+        Bytes outH, outP;
+        CHECK(!Ps2Audio::ReindexSfxBank(hdr.data(), hdr.size(), Bytes(15, 0).data(), 15, {0}, 1,
+                                        &outH, &outP, &err));
+        WriteU16(hdr.data() + 12, 0);
+        CHECK(!Ps2Audio::ReindexSfxBank(hdr.data(), hdr.size(), Bytes(16, 0).data(), 16, {0}, 1,
+                                        &outH, &outP, &err));
+        WriteU16(hdr.data() + 12, 22050);
+        WriteI32(hdr.data() + 8, 16);  // loopOff >= sndLen
+        CHECK(!Ps2Audio::ReindexSfxBank(hdr.data(), hdr.size(), Bytes(16, 0).data(), 16, {0}, 1,
+                                        &outH, &outP, &err));
+        WriteI32(hdr.data() + 8, 8);  // loopOff not 16-byte aligned
+        CHECK(!Ps2Audio::ReindexSfxBank(hdr.data(), hdr.size(), Bytes(16, 0).data(), 16, {0}, 1,
+                                        &outH, &outP, &err));
+
+        Bytes pakTbl(Ps2Audio::PAK_FILE_ENTRY_BYTES, 0);
+        std::memcpy(pakTbl.data(), "genrl", 5);
+        std::vector<std::string> names;
+        CHECK(Ps2Audio::ParsePackNames(pakTbl.data(), pakTbl.size(), Ps2Audio::PAK_FILE_ENTRY_BYTES,
+                                       &names, &err));
+        CHECK(names.size() == 1 && names[0] == "GENRL");
+    }
+
+    // DecodeSpuAdpcm resets predictor state and emits silence on SPU2 terminator blocks.
+    {
+        Bytes term(32, 0);
+        term[0] = 0x00u;
+        term[1] = 0x07u;
+        std::memset(term.data() + 2, 0x77u, 14);
+        auto pcm = Ps2Audio::DecodeSpuAdpcm(term.data(), term.size(), 1, 1234, -567);
+        CHECK(pcm.size() == Ps2Audio::ADPCM_BLOCK_SAMPLES);
+        bool allZero = true;
+        for (int16_t s : pcm) {
+            if (s != 0)
+                allZero = false;
+        }
+        CHECK(allZero);
     }
 }
 

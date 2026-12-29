@@ -93,7 +93,8 @@ public:
 
 private:
     bool WalkDirectory(uint32_t sector, uint32_t size, const std::string &prefix, unsigned depth,
-                       std::map<uint64_t, uint64_t> *visitedExtents, uint64_t *cumulativeBytes,
+                       std::map<uint64_t, uint64_t> *visitedExtents,
+                       std::set<std::string> *seenPaths, uint64_t *cumulativeBytes,
                        std::string *error);
 
     std::string path_;
@@ -125,6 +126,8 @@ public:
     Archive &operator=(Archive &&other) noexcept;
 
     bool Open(const std::string &path, uint64_t offset = 0, std::string *error = nullptr);
+    bool Open(const std::string &path, uint64_t offset, uint64_t archiveSize,
+              std::string *error = nullptr);
     void Close();
     bool IsOpen() const { return file_ != nullptr; }
 
@@ -134,9 +137,13 @@ public:
     bool ReadEntry(const ArchiveEntry &entry, std::vector<uint8_t> *out, std::string *error = nullptr) const;
 
 private:
+    bool OpenInternal(const std::string &path, uint64_t offset, bool hasArchiveSize,
+                      uint64_t archiveSize, std::string *error);
+
     std::string path_;
     uint64_t offset_ = 0;
     uint64_t fileSize_ = 0;
+    uint64_t archiveEnd_ = 0;
     FILE *file_ = nullptr;
     std::vector<ArchiveEntry> entries_;
 };
@@ -165,6 +172,7 @@ private:
     uint32_t expectedCount_ = 0;
     uint64_t reservedHeaderBytes_ = 0;
     uint64_t sector_ = 0;
+    bool failed_ = false;
     std::vector<uint8_t> directory_;
 };
 

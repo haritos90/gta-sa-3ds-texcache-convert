@@ -1,6 +1,7 @@
 #include "pc_downgrade/jojodiff.h"
 #include "pc_downgrade/pc_downgrade.h"
 #include "pc_downgrade/zip_reader.h"
+#include "utf8_path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +38,11 @@ using Bytes = std::vector<uint8_t>;
 Bytes ToBytes(const std::string &s)
 {
     return Bytes(s.begin(), s.end());
+}
+
+std::string PathStr(const fs::path &p)
+{
+    return PathUtil::SafePathString(p);
 }
 
 std::string ToString(const Bytes &b)
@@ -850,7 +856,7 @@ void TestZipReaderAndDeflate()
 
     ZipReader::Archive archive;
     std::string err;
-    CHECK(archive.OpenFile(zipPath.string(), &err));
+    CHECK(archive.OpenFile(PathStr(zipPath), &err));
     CHECK(archive.IsOpen());
     CHECK(archive.Entries().size() == 6u);
     CHECK(archive.Entries()[0].isDirectory);
@@ -1203,7 +1209,7 @@ void TestEditionDetection()
         setup(tmp.Path());
         PcDowngrade::EditionResult res;
         std::string err;
-        CHECK(PcDowngrade::DetectEdition(tmp.Path().string(), &res, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::DetectEdition(PathStr(tmp.Path()), &res, &err, 2, &fix.manifest));
         if (res.edition != want) {
             std::fprintf(stderr, "edition case %s: got %s (%s), want %s\n", tag.c_str(),
                          PcDowngrade::EditionName(res.edition), res.detail.c_str(),
@@ -1258,18 +1264,18 @@ void TestValidateDirsAndProviders()
     fs::create_directories(src);
     std::string err;
 
-    CHECK(!PcDowngrade::ValidateDirs(src.string(), src.string(), &err));
-    CHECK(!PcDowngrade::ValidateDirs(src.string(), (src / "out").string(), &err));
-    CHECK(!PcDowngrade::ValidateDirs(src.string(), (src / "a" / "b" / "out").string(), &err));
+    CHECK(!PcDowngrade::ValidateDirs(PathStr(src), PathStr(src), &err));
+    CHECK(!PcDowngrade::ValidateDirs(PathStr(src), PathStr(src / "out"), &err));
+    CHECK(!PcDowngrade::ValidateDirs(PathStr(src), PathStr(src / "a" / "b" / "out"), &err));
 
     std::error_code symEc;
     fs::path link = tmp.Path() / "game-link";
     fs::create_directory_symlink(src, link, symEc);
     if (!symEc) {
-        CHECK(!PcDowngrade::ValidateDirs(src.string(), link.string(), &err));
-        CHECK(!PcDowngrade::ValidateDirs(src.string(), (link / "out").string(), &err));
+        CHECK(!PcDowngrade::ValidateDirs(PathStr(src), PathStr(link), &err));
+        CHECK(!PcDowngrade::ValidateDirs(PathStr(src), PathStr(link / "out"), &err));
     }
-    CHECK(PcDowngrade::ValidateDirs(src.string(), (tmp.Path() / "game-1.0").string(), &err));
+    CHECK(PcDowngrade::ValidateDirs(PathStr(src), PathStr(tmp.Path() / "game-1.0"), &err));
 
     // Patch provider layouts: ZIP layouts + SHA-256 verification + extracted directory layouts.
     SyntheticFixture fix = MakeSyntheticFixture();
@@ -1285,10 +1291,10 @@ void TestValidateDirsAndProviders()
         Bytes z = BuildPatchArchiveZip(fix, prefixes[i], nested);
         std::string sha = PcDowngrade::Sha256Hex(z.data(), z.size());
         fs::path zPath = tmp.Path() / ("layout_" + std::to_string(i) + ".zip");
-        WriteFile(tmp.Path(), zPath.filename().string(), z);
+        WriteFile(tmp.Path(), PathStr(zPath.filename()), z);
 
         PcDowngrade::PatchSourceOptions opts;
-        opts.path = zPath.string();
+        opts.path = PathStr(zPath);
         opts.expectedSha256 = sha;
         auto provider = PcDowngrade::OpenPatchProvider(opts, &err);
         CHECK(provider != nullptr);
@@ -1323,7 +1329,7 @@ void TestValidateDirsAndProviders()
         Bytes z = BuildPatchArchiveZip(fix, "JPD/files/patches/", true);
         WriteFile(cacheDir, PcDowngrade::DEFAULT_PATCHES_FILE, z);
         PcDowngrade::PatchSourceOptions opts;
-        opts.cacheDir = cacheDir.string();
+        opts.cacheDir = PathStr(cacheDir);
         opts.expectedSha256 = PcDowngrade::Sha256Hex(z.data(), z.size());
         auto provider = PcDowngrade::OpenPatchProvider(opts, &err);
         CHECK(provider != nullptr);
@@ -1337,7 +1343,7 @@ void TestValidateDirsAndProviders()
         WriteFile(dirRoot / "JPD" / "files" / "patches", "Game.JPP", fix.exe10US);
 
         PcDowngrade::PatchSourceOptions opts;
-        opts.path = dirRoot.string();
+        opts.path = PathStr(dirRoot);
         auto provider = PcDowngrade::OpenPatchProvider(opts, &err);
         CHECK(provider != nullptr);
         if (provider) {
@@ -1358,7 +1364,7 @@ void TestEndToEndNonDestructiveDowngrade()
     WriteFile(tmp.Path(), "JPD_WithPatches.zip", zipBytes);
     std::string err;
     auto zipProvider = PcDowngrade::OpenZipPatchProvider(
-        (tmp.Path() / "JPD_WithPatches.zip").string(),
+        PathStr(tmp.Path() / "JPD_WithPatches.zip"),
         PcDowngrade::Sha256Hex(zipBytes.data(), zipBytes.size()), &err);
     CHECK(zipProvider != nullptr);
 
@@ -1387,8 +1393,8 @@ void TestEndToEndNonDestructiveDowngrade()
 
         std::vector<std::string> logs;
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.for3DS = false;
         opts.jobs = 4;
         opts.provider = zipProvider.get();
@@ -1422,7 +1428,7 @@ void TestEndToEndNonDestructiveDowngrade()
         CHECK(outSnap.count("stream.ini~") == 0u);
 
         PcDowngrade::VerifyResult vres;
-        CHECK(PcDowngrade::Verify(outDir.string(), false, &vres, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::Verify(PathStr(outDir), false, &vres, &err, 2, &fix.manifest));
         CHECK(vres.OK());
         CHECK(vres.passed == 4);
     }
@@ -1449,8 +1455,8 @@ void TestEndToEndNonDestructiveDowngrade()
         auto beforeSrc = SnapshotDir(srcDir);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.for3DS = true;
         opts.jobs = 3;
         opts.provider = zipProvider.get();
@@ -1478,7 +1484,7 @@ void TestEndToEndNonDestructiveDowngrade()
         CHECK(outSnap.count("ReadMe.txt") == 0u);
 
         PcDowngrade::VerifyResult vres;
-        CHECK(PcDowngrade::Verify(outDir.string(), true, &vres, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::Verify(PathStr(outDir), true, &vres, &err, 2, &fix.manifest));
         CHECK(vres.OK());
         CHECK(vres.passed == 3);
     }
@@ -1492,8 +1498,8 @@ void TestEndToEndNonDestructiveDowngrade()
             WriteFile(srcDir, kv.first, kv.second);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.jobs = 2;
         opts.provider = zipProvider.get();
         opts.manifest = &fix.manifest;
@@ -1520,8 +1526,8 @@ void TestEndToEndNonDestructiveDowngrade()
         WriteFile(srcDir, "models/gta3.img", fix.srcData["models/gta3.img"]);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.jobs = 2;
         opts.provider = v2Provider.get();
         opts.manifest = &fix.manifest;
@@ -1532,7 +1538,7 @@ void TestEndToEndNonDestructiveDowngrade()
         CHECK(res.patchedFiles == 2);
 
         PcDowngrade::VerifyResult vres;
-        CHECK(PcDowngrade::Verify(outDir.string(), false, &vres, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::Verify(PathStr(outDir), false, &vres, &err, 2, &fix.manifest));
         CHECK(vres.OK());
     }
 
@@ -1546,8 +1552,8 @@ void TestEndToEndNonDestructiveDowngrade()
         WriteFile(srcDir, "models/gta3.img", fix.targetData["models/gta3.img"]);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = out3DS.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(out3DS);
         opts.for3DS = true;
         opts.jobs = 2;
         opts.provider = nullptr;
@@ -1566,8 +1572,8 @@ void TestEndToEndNonDestructiveDowngrade()
             WriteFile(srcDir, kv.first, kv.second);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.for3DS = true;
         opts.jobs = 2;
         opts.provider = zipProvider.get();
@@ -1580,7 +1586,7 @@ void TestEndToEndNonDestructiveDowngrade()
         CHECK(!res.exeReplaced);
 
         PcDowngrade::VerifyResult vres;
-        CHECK(PcDowngrade::Verify(outDir.string(), true, &vres, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::Verify(PathStr(outDir), true, &vres, &err, 2, &fix.manifest));
         CHECK(vres.OK());
     }
 
@@ -1595,8 +1601,8 @@ void TestEndToEndNonDestructiveDowngrade()
         WriteFile(srcDir, "stream.ini", ToBytes("memory 13500"));
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.jobs = 2;
         opts.provider = nullptr;
         opts.manifest = &fix.manifest;
@@ -1608,7 +1614,7 @@ void TestEndToEndNonDestructiveDowngrade()
         CHECK(!res.exeReplaced);
 
         PcDowngrade::VerifyResult vres;
-        CHECK(PcDowngrade::Verify(outDir.string(), false, &vres, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::Verify(PathStr(outDir), false, &vres, &err, 2, &fix.manifest));
         CHECK(vres.OK());
     }
 
@@ -1627,8 +1633,8 @@ void TestEndToEndNonDestructiveDowngrade()
             WriteFile(srcDir, kv.first, kv.second);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.jobs = 2;
         opts.provider = badProvider.get();
         opts.manifest = &fix.manifest;
@@ -1647,7 +1653,7 @@ void TestEndToEndNonDestructiveDowngrade()
         WriteFile(vDir, "data/script/main.scm", ToBytes("CORRUPTED-MAIN-SCM"));
 
         PcDowngrade::VerifyResult vres;
-        CHECK(PcDowngrade::Verify(vDir.string(), false, &vres, &err, 2, &fix.manifest));
+        CHECK(PcDowngrade::Verify(PathStr(vDir), false, &vres, &err, 2, &fix.manifest));
         CHECK(!vres.OK());
         CHECK(vres.passed == 2);
         CHECK(vres.failed == 1);
@@ -1687,7 +1693,7 @@ void TestJojoDiffSeekAndReadBounds()
     // FileRandomReader rejects directories cleanly on POSIX.
     TempDir dirTmp("jojo_dir");
     JojoDiff::FileRandomReader dirReader;
-    CHECK(!dirReader.Open(dirTmp.Path().string(), &err));
+    CHECK(!dirReader.Open(PathStr(dirTmp.Path()), &err));
 #endif
 }
 
@@ -1758,7 +1764,7 @@ void TestHardeningAndSymlinkProtection()
         WriteFile(tmp.Path(), "cancel_patches.zip", z);
         std::atomic<bool> cancel{true};
         PcDowngrade::PatchSourceOptions pOpts;
-        pOpts.path = (tmp.Path() / "cancel_patches.zip").string();
+        pOpts.path = PathStr(tmp.Path() / "cancel_patches.zip");
         pOpts.expectedSha256 = PcDowngrade::Sha256Hex(z.data(), z.size());
         pOpts.cancel = &cancel;
         auto prov = PcDowngrade::OpenPatchProvider(pOpts, &err);
@@ -1780,8 +1786,8 @@ void TestHardeningAndSymlinkProtection()
         WriteFile(srcDir, "models/gta3.img", fix.srcData["models/gta3.img"]);
 
         PcDowngrade::Options opts;
-        opts.sourceDir = srcDir.string();
-        opts.outputDir = outDir.string();
+        opts.sourceDir = PathStr(srcDir);
+        opts.outputDir = PathStr(outDir);
         opts.jobs = 2;
         opts.provider = v2Provider.get();
         opts.manifest = &fix.manifest;
@@ -1797,8 +1803,8 @@ void TestHardeningAndSymlinkProtection()
         WriteFile(src101, "models/gta3.img", fix.targetData["models/gta3.img"]);
 
         PcDowngrade::Options opts101;
-        opts101.sourceDir = src101.string();
-        opts101.outputDir = out101.string();
+        opts101.sourceDir = PathStr(src101);
+        opts101.outputDir = PathStr(out101);
         opts101.for3DS = true;
         opts101.jobs = 2;
         opts101.manifest = &fix.manifest;
@@ -1817,12 +1823,39 @@ void TestHardeningAndSymlinkProtection()
         WriteFile(srcDir, "stream.ini", ToBytes("memory 13500"));
         const auto beforeSrc = SnapshotDir(srcDir);
 
-        // 4a. Dangling symlink at outputDir rejected by ValidateDirs.
+        // 4a. Dangling symlink (with and without trailing separator) at outputDir rejected by ValidateDirs.
         fs::path dangling = tmp.Path() / "dangling_out";
         std::error_code symEc;
         fs::create_symlink(tmp.Path() / "does_not_exist_target", dangling, symEc);
         if (!symEc) {
-            CHECK(!PcDowngrade::ValidateDirs(srcDir.string(), dangling.string(), &err));
+            CHECK(!PcDowngrade::ValidateDirs(PathStr(srcDir), PathStr(dangling), &err));
+            CHECK(!PcDowngrade::ValidateDirs(PathStr(srcDir), PathStr(dangling) + "/", &err));
+        }
+
+        // 4a-live. Live directory symlink with trailing slash rejected by ValidateDirs.
+        fs::path liveTarget = tmp.Path() / "live_target";
+        fs::create_directories(liveTarget);
+        fs::path liveLink = tmp.Path() / "live_link";
+        fs::create_directory_symlink(liveTarget, liveLink, symEc);
+        if (!symEc) {
+            CHECK(!PcDowngrade::ValidateDirs(PathStr(srcDir), PathStr(liveLink), &err));
+            CHECK(!PcDowngrade::ValidateDirs(PathStr(srcDir), PathStr(liveLink) + "/", &err));
+        }
+
+        // 4e. Stale regular .tmp file does not block downgrade output creation.
+        {
+            fs::path outStale = tmp.Path() / "out_stale_tmp";
+            fs::create_directories(outStale);
+            WriteFile(outStale, "stream.ini.tmp", ToBytes("STALE"));
+            PcDowngrade::Options opts;
+            opts.sourceDir = PathStr(srcDir);
+            opts.outputDir = PathStr(outStale);
+            opts.for3DS = true;
+            opts.jobs = 2;
+            opts.manifest = &fix.manifest;
+            PcDowngrade::Result res;
+            CHECK(PcDowngrade::Run(opts, &res, &err));
+            CHECK(ReadFile(outStale / "stream.ini") == ToBytes("memory 13500"));
         }
 
         // 4b. Symlink subdirectory inside existing outputDir pointing back into srcDir is refused.
@@ -1831,8 +1864,8 @@ void TestHardeningAndSymlinkProtection()
         fs::create_directory_symlink(srcDir / "data", outSubSym / "data", symEc);
         if (!symEc) {
             PcDowngrade::Options opts;
-            opts.sourceDir = srcDir.string();
-            opts.outputDir = outSubSym.string();
+            opts.sourceDir = PathStr(srcDir);
+            opts.outputDir = PathStr(outSubSym);
             opts.for3DS = true;
             opts.jobs = 2;
             opts.manifest = &fix.manifest;
@@ -1849,8 +1882,8 @@ void TestHardeningAndSymlinkProtection()
         fs::create_symlink(victim, outFileSym / "stream.ini", symEc);
         if (!symEc) {
             PcDowngrade::Options opts;
-            opts.sourceDir = srcDir.string();
-            opts.outputDir = outFileSym.string();
+            opts.sourceDir = PathStr(srcDir);
+            opts.outputDir = PathStr(outFileSym);
             opts.for3DS = true;
             opts.jobs = 2;
             opts.manifest = &fix.manifest;
@@ -1866,8 +1899,8 @@ void TestHardeningAndSymlinkProtection()
         fs::create_symlink(victim, outTmpSym / "stream.ini.tmp", symEc);
         if (!symEc) {
             PcDowngrade::Options opts;
-            opts.sourceDir = srcDir.string();
-            opts.outputDir = outTmpSym.string();
+            opts.sourceDir = PathStr(srcDir);
+            opts.outputDir = PathStr(outTmpSym);
             opts.for3DS = true;
             opts.jobs = 2;
             opts.manifest = &fix.manifest;

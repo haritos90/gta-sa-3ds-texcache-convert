@@ -849,22 +849,56 @@ void RemoveQuietly(const fs::path &path)
     fs::remove(path, ec);
 }
 
+fs::path StripTrailingSeparators(const fs::path &path)
+{
+    const fs::path::string_type &native = path.native();
+    const size_t minLen = path.root_path().native().size();
+    size_t end = native.size();
+    while (end > minLen && (native[end - 1] == static_cast<fs::path::value_type>('/') ||
+                            native[end - 1] == static_cast<fs::path::value_type>('\\'))) {
+        --end;
+    }
+    if (end == native.size())
+        return path;
+    return fs::path(native.substr(0, end));
+}
+
+bool IsSymlinkOrReparsePoint(const fs::path &path)
+{
+    const fs::path clean = StripTrailingSeparators(path);
+    std::error_code ec;
+    fs::file_status st = fs::symlink_status(clean, ec);
+    if (!ec && fs::is_symlink(st))
+        return true;
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(clean.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        return true;
+#endif
+    return false;
+}
+
 bool RefuseSymlinkOrDirectoryTarget(const fs::path &dstPath, std::string *error)
 {
+    const fs::path clean = StripTrailingSeparators(dstPath);
+    if (IsSymlinkOrReparsePoint(clean)) {
+        SetError(error, "refusing to overwrite symlink in output directory \"" + SafePathString(clean) + "\"");
+        return false;
+    }
     std::error_code ec;
-    fs::file_status st = fs::symlink_status(dstPath, ec);
+    fs::file_status st = fs::symlink_status(clean, ec);
     if (ec && st.type() == fs::file_type::not_found)
         return true;
     if (ec) {
-        SetError(error, "inspect output target \"" + SafePathString(dstPath) + "\": " + ec.message());
+        SetError(error, "inspect output target \"" + SafePathString(clean) + "\": " + ec.message());
         return false;
     }
     if (fs::is_symlink(st)) {
-        SetError(error, "refusing to overwrite symlink in output directory \"" + SafePathString(dstPath) + "\"");
+        SetError(error, "refusing to overwrite symlink in output directory \"" + SafePathString(clean) + "\"");
         return false;
     }
     if (fs::is_directory(st)) {
-        SetError(error, "output target \"" + SafePathString(dstPath) + "\" is an existing directory");
+        SetError(error, "output target \"" + SafePathString(clean) + "\" is an existing directory");
         return false;
     }
     return true;
@@ -872,9 +906,13 @@ bool RefuseSymlinkOrDirectoryTarget(const fs::path &dstPath, std::string *error)
 
 bool EnsureSafeOutputDirectory(const fs::path &outRoot, const fs::path &targetDir, std::string *error)
 {
-    const fs::path normRoot = outRoot.lexically_normal();
-    const fs::path normTarget = targetDir.lexically_normal();
+    const fs::path normRoot = StripTrailingSeparators(outRoot.lexically_normal());
+    const fs::path normTarget = StripTrailingSeparators(targetDir.lexically_normal());
 
+    if (IsSymlinkOrReparsePoint(normRoot)) {
+        SetError(error, "refusing to write through symlink output directory \"" + SafePathString(normRoot) + "\"");
+        return false;
+    }
     std::error_code rootEc;
     fs::file_status rootSt = fs::symlink_status(normRoot, rootEc);
     if (rootEc && rootSt.type() != fs::file_type::not_found) {
@@ -897,7 +935,7 @@ bool EnsureSafeOutputDirectory(const fs::path &outRoot, const fs::path &targetDi
             return false;
         }
         rootSt = fs::symlink_status(normRoot, rootEc);
-        if (rootEc || fs::is_symlink(rootSt) || !fs::is_directory(rootSt)) {
+        if (rootEc || IsSymlinkOrReparsePoint(normRoot) || !fs::is_directory(rootSt)) {
             SetError(error, "output directory \"" + SafePathString(normRoot) + "\" is not a safe directory");
             return false;
         }
@@ -916,6 +954,10 @@ bool EnsureSafeOutputDirectory(const fs::path &outRoot, const fs::path &targetDi
             return false;
         }
         cur /= part;
+        if (IsSymlinkOrReparsePoint(cur)) {
+            SetError(error, "refusing to follow symlink subdirectory \"" + SafePathString(cur) + "\"");
+            return false;
+        }
         std::error_code stEc;
         fs::file_status st = fs::symlink_status(cur, stEc);
         if (stEc && st.type() != fs::file_type::not_found) {
@@ -940,7 +982,7 @@ bool EnsureSafeOutputDirectory(const fs::path &outRoot, const fs::path &targetDi
             return false;
         }
         st = fs::symlink_status(cur, stEc);
-        if (stEc || fs::is_symlink(st) || !fs::is_directory(st)) {
+        if (stEc || IsSymlinkOrReparsePoint(cur) || !fs::is_directory(st)) {
             SetError(error, "refusing to follow symlink subdirectory \"" + SafePathString(cur) + "\"");
             return false;
         }
@@ -955,83 +997,106 @@ bool OpenExclusiveTempFile(const fs::path &dstPath, fs::path *tmpPathOut, FILE *
     if (!RefuseSymlinkOrDirectoryTarget(dstPath, error))
         return false;
 
-    fs::path tmpPath = dstPath;
-    tmpPath += ".tmp";
+    const fs::path baseTmp = dstPath.native() + fs::path(".tmp").native();
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    for (unsigned attempt = 0; attempt < 64u; ++attempt) {
+        fs::path tmpPath = baseTmp;
+        if (attempt > 0)
+            tmpPath += "." + std::to_string(pid) + "." + std::to_string(attempt);
 
-    std::error_code tmpEc;
-    fs::file_status tmpSt = fs::symlink_status(tmpPath, tmpEc);
-    if (!tmpEc && fs::is_symlink(tmpSt)) {
-        SetError(error, "refusing to write through symlink temporary path \"" + SafePathString(tmpPath) + "\"");
-        return false;
-    }
+        if (IsSymlinkOrReparsePoint(tmpPath)) {
+            SetError(error, "refusing to write through symlink temporary path \"" + SafePathString(tmpPath) + "\"");
+            return false;
+        }
 
-    std::string tmpUtf8;
-    if (!PathToStringNoThrow(tmpPath, &tmpUtf8)) {
-        SetError(error, "unrepresentable temporary output path");
-        return false;
-    }
+        std::string tmpUtf8;
+        if (!PathToStringNoThrow(tmpPath, &tmpUtf8)) {
+            SetError(error, "unrepresentable temporary output path");
+            return false;
+        }
 
 #ifdef _WIN32
-    std::wstring tmpWide;
-    if (!PathUtil::Utf8ToWide(tmpUtf8, &tmpWide)) {
-        SetError(error, "invalid UTF-8 temporary output path \"" + tmpUtf8 + "\"");
-        return false;
-    }
-    const DWORD existingAttrs = GetFileAttributesW(tmpWide.c_str());
-    if (existingAttrs != INVALID_FILE_ATTRIBUTES && (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        SetError(error, "refusing to write through reparse point \"" + tmpUtf8 + "\"");
-        return false;
-    }
-    HANDLE h = CreateFileW(tmpWide.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD lastErr = GetLastError();
-        SetError(error, "create temporary output \"" + tmpUtf8 + "\": Windows error " +
-                            std::to_string(static_cast<unsigned long>(lastErr)));
-        return false;
-    }
-    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_BINARY | _O_WRONLY);
-    if (fd < 0) {
-        CloseHandle(h);
-        DeleteFileW(tmpWide.c_str());
-        SetError(error, "attach descriptor for temporary output \"" + tmpUtf8 + "\"");
-        return false;
-    }
-    FILE *f = _fdopen(fd, "wb");
-    if (!f) {
-        _close(fd);
-        DeleteFileW(tmpWide.c_str());
-        SetError(error, "attach FILE stream for temporary output \"" + tmpUtf8 + "\"");
-        return false;
-    }
+        std::wstring tmpWide;
+        if (!PathUtil::Utf8ToWide(tmpUtf8, &tmpWide)) {
+            SetError(error, "invalid UTF-8 temporary output path \"" + tmpUtf8 + "\"");
+            return false;
+        }
+        const DWORD existingAttrs = GetFileAttributesW(tmpWide.c_str());
+        if (existingAttrs != INVALID_FILE_ATTRIBUTES && (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            SetError(error, "refusing to write through reparse point \"" + tmpUtf8 + "\"");
+            return false;
+        }
+        HANDLE h = CreateFileW(tmpWide.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD lastErr = GetLastError();
+            if (lastErr == ERROR_FILE_EXISTS || lastErr == ERROR_ALREADY_EXISTS) {
+                if (IsSymlinkOrReparsePoint(tmpPath)) {
+                    SetError(error, "refusing to write through reparse point \"" + tmpUtf8 + "\"");
+                    return false;
+                }
+                continue;
+            }
+            SetError(error, "create temporary output \"" + tmpUtf8 + "\": Windows error " +
+                                std::to_string(static_cast<unsigned long>(lastErr)));
+            return false;
+        }
+        const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_BINARY | _O_WRONLY);
+        if (fd < 0) {
+            CloseHandle(h);
+            DeleteFileW(tmpWide.c_str());
+            SetError(error, "attach descriptor for temporary output \"" + tmpUtf8 + "\"");
+            return false;
+        }
+        FILE *f = _fdopen(fd, "wb");
+        if (!f) {
+            _close(fd);
+            DeleteFileW(tmpWide.c_str());
+            SetError(error, "attach FILE stream for temporary output \"" + tmpUtf8 + "\"");
+            return false;
+        }
 #else
-    int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+        int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
 #ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
+        flags |= O_CLOEXEC;
 #endif
-    errno = 0;
-    const int fd = ::open(tmpUtf8.c_str(), flags, 0644);
-    if (fd < 0) {
-        const int err = errno;
-        SetError(error, "create temporary output \"" + tmpUtf8 + "\": " +
-                            std::generic_category().message(err));
-        return false;
-    }
-    errno = 0;
-    FILE *f = ::fdopen(fd, "wb");
-    if (!f) {
-        const int err = errno;
-        ::close(fd);
-        RemoveQuietly(tmpPath);
-        SetError(error, "attach FILE stream for temporary output \"" + tmpUtf8 + "\": " +
-                            std::generic_category().message(err));
-        return false;
-    }
+        errno = 0;
+        const int fd = ::open(tmpUtf8.c_str(), flags, 0644);
+        if (fd < 0) {
+            const int err = errno;
+            if (err == EEXIST) {
+                if (IsSymlinkOrReparsePoint(tmpPath)) {
+                    SetError(error, "refusing to write through symlink temporary path \"" + tmpUtf8 + "\"");
+                    return false;
+                }
+                continue;
+            }
+            SetError(error, "create temporary output \"" + tmpUtf8 + "\": " +
+                                std::generic_category().message(err));
+            return false;
+        }
+        errno = 0;
+        FILE *f = ::fdopen(fd, "wb");
+        if (!f) {
+            const int err = errno;
+            ::close(fd);
+            RemoveQuietly(tmpPath);
+            SetError(error, "attach FILE stream for temporary output \"" + tmpUtf8 + "\": " +
+                                std::generic_category().message(err));
+            return false;
+        }
 #endif
+        *tmpPathOut = std::move(tmpPath);
+        *fileOut = f;
+        return true;
+    }
 
-    *tmpPathOut = std::move(tmpPath);
-    *fileOut = f;
-    return true;
+    SetError(error, "unable to allocate exclusive temporary output for \"" + SafePathString(dstPath) + "\"");
+    return false;
 }
 
 bool CommitTempFile(const fs::path &tmpPath, const fs::path &dstPath, std::string *error)
@@ -1055,20 +1120,27 @@ bool CommitTempFile(const fs::path &tmpPath, const fs::path &dstPath, std::strin
         SetError(error, "invalid UTF-8 path during commit");
         return false;
     }
-    const DWORD dstAttrs = GetFileAttributesW(dstWide.c_str());
-    if (dstAttrs != INVALID_FILE_ATTRIBUTES && (dstAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        RemoveQuietly(tmpPath);
-        SetError(error, "refusing to overwrite reparse point \"" + dstUtf8 + "\"");
-        return false;
+    DWORD lastErr = ERROR_SUCCESS;
+    for (unsigned attempt = 0; attempt < 5u; ++attempt) {
+        const DWORD dstAttrs = GetFileAttributesW(dstWide.c_str());
+        if (dstAttrs != INVALID_FILE_ATTRIBUTES && (dstAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            RemoveQuietly(tmpPath);
+            SetError(error, "refusing to overwrite reparse point \"" + dstUtf8 + "\"");
+            return false;
+        }
+        if (MoveFileExW(tmpWide.c_str(), dstWide.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        lastErr = GetLastError();
+        if (lastErr != ERROR_SHARING_VIOLATION && lastErr != ERROR_ACCESS_DENIED)
+            break;
+        Sleep(20u * (attempt + 1u));
     }
-    if (!MoveFileExW(tmpWide.c_str(), dstWide.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD lastErr = GetLastError();
-        RemoveQuietly(tmpPath);
-        SetError(error, "commit output \"" + dstUtf8 + "\": Windows error " +
-                            std::to_string(static_cast<unsigned long>(lastErr)));
-        return false;
-    }
+    RemoveQuietly(tmpPath);
+    SetError(error, "commit output \"" + dstUtf8 + "\": Windows error " +
+                        std::to_string(static_cast<unsigned long>(lastErr)));
+    return false;
 #else
     errno = 0;
     if (::rename(tmpUtf8.c_str(), dstUtf8.c_str()) != 0) {
@@ -1077,8 +1149,8 @@ bool CommitTempFile(const fs::path &tmpPath, const fs::path &dstPath, std::strin
         SetError(error, "commit output \"" + dstUtf8 + "\": " + std::generic_category().message(err));
         return false;
     }
-#endif
     return true;
+#endif
 }
 
 bool ApplyPatchFile(const fs::path &srcPath, const fs::path &dstPath, uint64_t srcSize, const PatchFile &pf,
@@ -1167,7 +1239,7 @@ bool ExtractExecutableToOutput(const fs::path &outputDir, Edition edition, const
     std::unique_ptr<JojoDiff::SequentialReader> exeReader;
     {
         std::lock_guard<std::mutex> lock(*openMu);
-        exeReader = provider->OpenExecutable(error, cancelA);
+        exeReader = provider->OpenExecutable(error, cancelA, cancelB);
     }
     if (!exeReader) {
         if (error && !IsCancelled(cancelA, cancelB))
@@ -2114,14 +2186,12 @@ bool ValidateDirs(const std::string &sourceDir, const std::string &outputDir, st
         return false;
     }
 
-    fs::path absOut = fs::absolute(PathUtil::PathFromUtf8(outputDir), ec);
+    fs::path absOut = StripTrailingSeparators(fs::absolute(PathUtil::PathFromUtf8(outputDir), ec));
     if (ec) {
         SetError(error, "resolve output directory: " + ec.message());
         return false;
     }
-    std::error_code outSymEc;
-    fs::file_status outSymStatus = fs::symlink_status(absOut, outSymEc);
-    if (!outSymEc && fs::is_symlink(outSymStatus)) {
+    if (IsSymlinkOrReparsePoint(absOut)) {
         SetError(error, "output directory \"" + outputDir + "\" must not be a symlink");
         return false;
     }

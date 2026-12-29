@@ -1643,7 +1643,7 @@ template <typename Visit> bool ForEachTexture(const uint8_t *data, size_t bytes,
 
 bool WritePng(const std::string &path, const uint8_t *rgba, unsigned width, unsigned height)
 {
-    if (!rgba || width == 0 || height == 0)
+    if (!rgba || width == 0 || height == 0 || width > 0x7FFFFFFFu || height > 0x7FFFFFFFu)
         return false;
     const size_t widthSz = (size_t)width;
     const size_t heightSz = (size_t)height;
@@ -1656,7 +1656,7 @@ bool WritePng(const std::string &path, const uint8_t *rgba, unsigned width, unsi
     raw.reserve(rowBytes * heightSz);
     for (unsigned y = 0; y < height; y++) {
         raw.push_back(0);
-        raw.insert(raw.end(), rgba + (size_t)y * widthSz * 4u, rgba + (size_t)(y + 1u) * widthSz * 4u);
+        raw.insert(raw.end(), rgba + (size_t)y * widthSz * 4u, rgba + ((size_t)y + 1u) * widthSz * 4u);
     }
     std::vector<uint8_t> zlib;
     zlib.push_back(0x78);
@@ -2014,11 +2014,16 @@ int Convert(const Options &options, Summary *summary)
             return 1;
         }
 
-    if (!MakeDirectories(output) || (!options.allowOutputInsideGame && Inside(RealPath(output), game))) {
+    if (!MakeDirectories(output)) {
         Logf(log, "texcache: cannot use output directory %s\n", output.c_str());
         return 1;
     }
-    output = RealPath(output);
+    const std::string realOutput = RealPath(output);
+    if (realOutput.empty() || (!options.allowOutputInsideGame && Inside(realOutput, game))) {
+        Logf(log, "texcache: cannot use output directory %s\n", output.c_str());
+        return 1;
+    }
+    output = realOutput;
     if (strippedFilename && options.verbose)
         Logf(log, "texcache: using output directory %s\n", output.c_str());
 
@@ -2026,6 +2031,10 @@ int Convert(const Options &options, Summary *summary)
     summary->threads = threads;
     summary->encoder = options.encoder;
     std::string cachePath = Join(output, CACHE_FILE);
+    if (IsDirectory(cachePath)) {
+        Logf(log, "texcache: %s: output path is an existing directory\n", cachePath.c_str());
+        return 1;
+    }
     OldPack old;
     if (!options.rebuild)
         LoadOldPack(cachePath, &old, log);
@@ -2159,6 +2168,16 @@ int Convert(const Options &options, Summary *summary)
         RemoveFilePath(temporary);
         old.file.Close();
     };
+    bool tempActive = false;
+    struct TempFileGuard {
+        bool &active;
+        std::function<void()> cleanup;
+        ~TempFileGuard()
+        {
+            if (active)
+                cleanup();
+        }
+    } tempGuard{tempActive, abortCleanup};
 
     bool ok = true;
     bool cancelled = false;
@@ -2291,6 +2310,7 @@ int Convert(const Options &options, Summary *summary)
                 Logf(log, "texcache: %s\n", openErr.c_str());
                 return 1;
             }
+            tempActive = true;
         }
 
         std::vector<uint8_t> zeros((size_t)header.dataSector * TexCache::SECTOR_BYTES, 0);
@@ -2622,10 +2642,12 @@ int Convert(const Options &options, Summary *summary)
             writeError = strerror(errno);
             ok = false;
         }
+        errno = 0;
         if (ok && _commit(_fileno(file)) != 0) {
             writeError = strerror(errno);
             ok = false;
         }
+        errno = 0;
         if (fclose(file) != 0 && ok) {
             writeError = strerror(errno);
             ok = false;
@@ -2640,14 +2662,18 @@ int Convert(const Options &options, Summary *summary)
         if (!ok || !MoveReplaceWithRetry(temporary, cachePath, &moveError)) {
             std::string reason = !ok ? writeError : WinError(moveError);
             Logf(log, "texcache: writing %s failed: %s\n", cachePath.c_str(), reason.c_str());
+            tempActive = false;
             RemoveFilePath(temporary);
             return 1;
         }
+        tempActive = false;
 #else
+        errno = 0;
         if (ok && fsync(file) != 0) {
             writeError = strerror(errno);
             ok = false;
         }
+        errno = 0;
         if (close(file) != 0 && ok) {
             writeError = strerror(errno);
             ok = false;
@@ -2656,15 +2682,19 @@ int Convert(const Options &options, Summary *summary)
         old.file.Close();
         if (!ok) {
             Logf(log, "texcache: writing %s failed: %s\n", cachePath.c_str(), writeError.c_str());
+            tempActive = false;
             RemoveFilePath(temporary);
             return 1;
         }
+        errno = 0;
         if (rename(temporary.c_str(), cachePath.c_str()) != 0) {
             std::string reason = strerror(errno);
             Logf(log, "texcache: writing %s failed: %s\n", cachePath.c_str(), reason.c_str());
+            tempActive = false;
             RemoveFilePath(temporary);
             return 1;
         }
+        tempActive = false;
         int directory = open(output.c_str(), O_RDONLY | O_CLOEXEC);
         if (directory >= 0) {
             fsync(directory);
@@ -2948,6 +2978,10 @@ int Dump(const std::string &gameDirectory, const std::string &cacheDirectory, co
         if (offset + TexCache::SECTION_BYTES > pack.size ||
             TexCache::ReadSection(pack.data + offset, &section) != TexCache::OK || wanted != section.path)
             continue;
+        if ((uint64_t)section.firstSlot + section.slotCount > header.slotCount) {
+            fprintf(stderr, "texcache: section %s slot range exceeds header\n", section.path);
+            return 1;
+        }
         for (uint32_t s = 0; s < section.slotCount; s++) {
             TexCache::PackSlot slot;
             size_t slotOffset = (size_t)header.slotTableSector * TexCache::SECTOR_BYTES +
@@ -2988,8 +3022,9 @@ int Dump(const std::string &gameDirectory, const std::string &cacheDirectory, co
                            });
 
             MappedFile source;
-            std::string relative = ResolveCase(RealPath(gameDirectory), section.path);
-            if (!relative.empty() && source.Open(Join(RealPath(gameDirectory), relative), &error)) {
+            const std::string realGame = RealPath(gameDirectory);
+            std::string relative = realGame.empty() ? std::string() : ResolveCase(realGame, section.path);
+            if (!realGame.empty() && !relative.empty() && source.Open(Join(realGame, relative), &error)) {
                 const uint8_t *data = source.data;
                 size_t bytes = source.size;
                 if (section.kind == TexCache::SECTION_IMG) {
