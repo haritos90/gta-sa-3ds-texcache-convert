@@ -1,34 +1,30 @@
-texcache-convert - Offline Texture Cache Converter for GTA: San Andreas (New 3DS)
+texcache-convert - Unified Data & Texture Cache Converter for GTA: San Andreas (3DS)
 
-Converts a verified PC US 1.0 GTA: San Andreas folder into textures.cache (~699 MiB)
-in 1-15 minutes on a computer instead of 8.4-14 hours on the console (~750 MiB free).
+Prepares ready-to-copy Nintendo 3DS SD card files on Windows, macOS, or Linux from:
+- Verified PC US 1.0 folders -> textures.cache (~699 MiB)
+- Steam / RGL / Retail 1.01/2.0 PC folders (--prepare-sd + --patches) -> /3ds/gtasa/
+- PlayStation 2 DVD .iso images -> standalone /3ds/gtasa-ps2/ (~3.5 GiB + ~284 MiB cache)
+
+Source folders and .iso files are read-only and never modified.
 
 Easiest way (interactive mode - zero command syntax):
 - Windows: Extract the entire ZIP first (right-click -> Extract All...), then
-  double-click texcache-convert.exe (or drag the PC 1.0 game folder onto it).
+  double-click texcache-convert.exe (or drag a PC folder or PS2 .iso onto it).
   If Windows SmartScreen appears, choose More info -> Run anyway.
 - macOS / Linux: Extract the archive and run ./texcache-convert in Terminal.
   On macOS, clear quarantine first if prompted:
     xattr -d com.apple.quarantine ./texcache-convert && chmod +x ./texcache-convert
 
-Interactive mode auto-detects GTA: San Andreas installs and 3DS SD cards, verifies
-PC 1.0 files, lets you pick a numbered folder or drag-and-drop a folder and press
-Enter, and displays a live progress bar with ETA.
-
-Which folder is the game folder:
-- Pick the downgraded PC 1.0 folder directly containing models/, data/, and audio/
-  (not models/ itself and not an outer wrapper folder).
-
-Command-line examples (do not type < > brackets; quote paths with spaces; avoid a
-trailing \ before " on Windows; or drag folders into the terminal window):
-- Windows:       .\texcache-convert.exe "C:\gtasa-1.0" "C:\gtasa-texcache"
-- macOS / Linux: ./texcache-convert ~/gtasa-1.0 ~/gtasa-texcache
-The output folder is created automatically and must be outside the game folder.
+Command-line examples (quote paths with spaces; no trailing \ before " on Windows):
+- PC 1.0 cache:  .\texcache-convert.exe "C:\gtasa-1.0" "C:\gtasa-texcache"
+- PC downgrade:  .\texcache-convert.exe --prepare-sd --patches "C:\JPD_WithPatches.zip" "C:\gtasa-steam" "C:\gtasa-3ds"
+- PS2 disc ISO:  .\texcache-convert.exe "C:\gtasa-ps2.iso" "C:\gtasa-ps2"
+- macOS / Linux: ./texcache-convert ~/gtasa-ps2.iso ~/gtasa-ps2
 
 Copy to the Nintendo 3DS SD card:
-- Confirm the file is named textures.cache (~699 MiB, not textures.cache.tmp).
-- Copy it to 3ds/gtasa/texcache/textures.cache on the root of the 3DS SD card
-  (for example E:\3ds\gtasa\texcache\textures.cache on Windows; not 3ds/gtasa/cache/).
+- PC 1.0 cache only: copy textures.cache to sdmc:/3ds/gtasa/texcache/textures.cache
+- PC --prepare-sd folder: copy its contents into sdmc:/3ds/gtasa/
+- PS2 .iso output folder: copy its contents into sdmc:/3ds/gtasa-ps2/
 
 Full guide, troubleshooting, and releases:
 https://github.com/haritos90/gta-sa-3ds-texcache-convert

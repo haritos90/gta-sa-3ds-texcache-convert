@@ -1,15 +1,21 @@
 # gta-sa-3ds-texcache-convert
 
-Offline texture cache converter (`texcache-convert`) for [gta-sa-3ds](https://github.com/haritos90/gta-sa-3ds). It converts a verified PC US 1.0 copy of _Grand Theft Auto: San Andreas_ into `textures.cache` on Windows, macOS, or Linux before copying the file to the New Nintendo 3DS SD card.
+Unified offline data and texture cache converter (`texcache-convert`) for [gta-sa-3ds](https://github.com/haritos90/gta-sa-3ds). On Windows, macOS, or Linux, it prepares ready-to-copy Nintendo 3DS SD card data from either:
 
-> **WARNING:** On-console generation of `textures.cache` **TAKES APPROXIMATELY 8.4–14 HOURS ON HARDWARE**. Precomputing `textures.cache` on Windows, macOS, or Linux with `texcache-convert` uses the same shared encoder (`rg_etc1` at `medium` quality), produces byte-identical native ETC1/ETC1A4 texture payloads (`3,654` texture dictionaries / `32,431` textures, `698.96 MiB`), and finishes in minutes.
+- **PC installs (Retail 1.0, 1.01, 2.0, Steam, or Rockstar Games Launcher):** Builds `textures.cache` directly from a verified PC US 1.0 folder, or non-destructively downgrades Steam/RGL/Retail installs (`--prepare-sd`) and precomputes `textures.cache` into an SD-ready `gtasa/` folder.
+- **PlayStation 2 DVD `.iso` images:** Converts a verified PS2 disc image (`SLUS-20946` v3.00, `SLES-52541` v2.01, or recognized retail serials) into a standalone SD-ready `gtasa-ps2/` folder with converted world archives, native SPU2 ADPCM SFX and `P2AD` audio streams, remapped localized `.gxt` texts, and precomputed `textures.cache` (`~283.5 MiB`).
+
+> **WARNING:** On-console generation of `textures.cache` **TAKES APPROXIMATELY 8.4–14 HOURS ON HARDWARE**. Precomputing `textures.cache` on Windows, macOS, or Linux with `texcache-convert` uses the same shared encoder (`rg_etc1` at `medium` quality), produces byte-identical native ETC1/ETC1A4 payloads (`698.96 MiB` for PC 1.0; `283.49 MiB` for PS2), and finishes in minutes.
 
 ## Before you start
 
-- **Clean PC US 1.0 game folder:** Requires a verified clean **PC US 1.0** installation — specifically the game root folder directly containing `models/`, `data/`, and `audio/` (do not pick `models/` itself or an outer wrapper folder). Downgrade Rockstar Games Launcher or Steam installs first with [gtasa-open-downgrader](https://github.com/xxanqw/gtasa-open-downgrader) (GUI) or [gta-sa-multiplatform-downgrader](https://github.com/haritos90/gta-sa-multiplatform-downgrader) (CLI). No game data is hosted in this repository.
-- **Time and local storage:** Runs in roughly **1–15 minutes** depending on CPU cores (`100%` CPU usage during conversion is expected). Keep both the game folder and the output folder on a local drive rather than converting directly onto the 3DS SD card.
-- **Free disk space:** Needs about **750 MiB** of free space on the computer (`textures.cache` is `~699 MiB`).
-- **Terminal wizard (no GUI window):** `texcache-convert` is a command-line tool with a built-in interactive guided terminal wizard that shows auto-detected folder suggestions, PC 1.0 status checks, and a live progress bar with ETA.
+- **Source game data (read-only):** Supply either a PC _Grand Theft Auto: San Andreas_ installation folder (directly containing `models/`, `data/`, and `audio/`) or a PlayStation 2 DVD `.iso` image (`~4.2–4.5 GiB`). Source folders and `.iso` files are never modified. No game data is hosted in this repository.
+- **Local patch archive for non-1.0 PC installs:** Downgrading Steam, Rockstar Games Launcher, or Retail 1.01/2.0 PC installs requires a local `JPD_WithPatches.zip` (or extracted patches folder) passed via `--patches` or selected in interactive mode. Desktop PC users who only want a standalone PC downgrader can continue using [gta-sa-multiplatform-downgrader](https://github.com/haritos90/gta-sa-multiplatform-downgrader).
+- **Free local disk space:** Keep both the source and output on a local drive before copying to the 3DS SD card:
+  - PC 1.0 `textures.cache` only: `~750 MiB` free (`698.96 MiB` output).
+  - Full PC downgrade + SD folder (`--prepare-sd`): `~5.6 GiB` free.
+  - Full PS2 `.iso` conversion + `textures.cache`: `~4.5 GiB` free (`~3.5 GiB` data + `~283.5 MiB` cache).
+- **Terminal wizard (no GUI window):** Running `texcache-convert` with no arguments opens an interactive guided terminal wizard with auto-detected PC installs, removable 3DS SD cards, drag-and-drop paths, and a live progress bar with ETA.
 
 ## Step 1: Download and extract `texcache-convert`
 
@@ -49,108 +55,103 @@ grep linux-x64 SHA256SUMS | sha256sum -c -
 
 ### Option A — Interactive wizard (recommended; no commands to type)
 
-Interactive mode requires zero command syntax: choose a numbered detected folder or drag-and-drop a folder from File Explorer or Finder into the terminal window and press `Enter`.
+Interactive mode requires zero command syntax: choose a numbered detected PC folder or drag-and-drop a PC folder or PS2 `.iso` file into the terminal window and press `Enter`.
 
-- **Windows:** Double-click `texcache-convert.exe` (or drag the downgraded PC 1.0 game folder — the folder directly containing `models/`, `data/`, and `audio/` — directly onto `texcache-convert.exe`). The tool scans the Windows Registry (Steam, Rockstar Games Launcher, and retail installs), common folders, and removable 3DS SD cards, displays numbered folder suggestions with PC 1.0 hash verification badges, accepts numbered picks or drag-and-drop paths, and shows a live progress bar with ETA.
-- **macOS / Linux:** Open Terminal in the extracted folder and run `./texcache-convert` for the same guided prompts, auto-detected folder suggestions, PC 1.0 hash verification, drag-and-drop path input, and live progress bar with ETA.
+- **Windows:** Double-click `texcache-convert.exe` (or drag a PC folder or PS2 `.iso` directly onto `texcache-convert.exe`).
+- **macOS / Linux:** Open Terminal in the extracted folder and run `./texcache-convert`.
 
-### Option B — Command-line one-liner
+### Option B — Command-line one-liners
 
-Pass two folder paths: first the downgraded PC 1.0 game folder (directly containing `models/`, `data/`, and `audio/`), then a separate output folder. The output folder is created automatically and **must be outside the game folder** (never place the output folder inside the game folder). Replace the concrete example paths below with your actual folders without typing `< >` angle brackets; keep `"..."` quotes around any path containing spaces (on Windows, avoid a trailing `\` immediately before the closing `"`, such as `"C:\Games\GTA SA"` rather than `"C:\Games\GTA SA\"`; on macOS and Linux, use a full path such as `"/Users/name/GTA San Andreas"` when quoting because `~` does not expand inside quotes), or drag a folder from File Explorer or Finder directly into the terminal window instead of typing its path.
+Replace the example paths below with your actual folders or `.iso` path (keep `"..."` quotes around paths containing spaces; on Windows, avoid a trailing `\` immediately before a closing `"`):
 
-- **Windows (Command Prompt or PowerShell):**
+- **PC 1.0 `textures.cache` only:**
 
 ```powershell
+# Windows
 .\texcache-convert.exe "C:\gtasa-1.0" "C:\gtasa-texcache"
 ```
 
-- **macOS / Linux:**
-
 ```sh
+# macOS / Linux
 ./texcache-convert ~/gtasa-1.0 ~/gtasa-texcache
 ```
 
-### What to expect while running
+- **PC downgrade + full SD-ready folder (Steam, RGL, or Retail 1.01/2.0):**
 
-`texcache-convert` reads the PC 1.0 game folder in read-only mode and runs in three stages:
+```powershell
+# Windows
+.\texcache-convert.exe --prepare-sd --patches "C:\Downloads\JPD_WithPatches.zip" "C:\Games\GTA San Andreas" "C:\gtasa-3ds"
+```
 
-1. **Scanning:** Indexes the texture archives under `models/` and `data/` without modifying any game files.
-2. **Converting:** Encodes all textures across host CPU cores using the console `medium` (`rg_etc1`) setting while updating a live progress bar with ETA.
-3. **Finalizing:** Writes output to `textures.cache.tmp` during conversion and renames it to `textures.cache` only upon completion. Cancelling with `Ctrl+C` removes the incomplete `textures.cache.tmp` file cleanly.
+```sh
+# macOS / Linux
+./texcache-convert --prepare-sd --patches ~/Downloads/JPD_WithPatches.zip ~/gtasa-rgl ~/gtasa-3ds
+```
 
-## Step 3: Copy `textures.cache` to the 3DS SD card
+- **PlayStation 2 `.iso` to full SD-ready `gtasa-ps2` folder:**
 
-In this guide, `sdmc:/` means the root of the Nintendo 3DS SD card (for example `E:\3ds\gtasa\texcache\textures.cache` when the SD card mounts as drive `E:` on Windows).
+```powershell
+# Windows
+.\texcache-convert.exe "C:\Games\gtasa-ps2.iso" "C:\gtasa-ps2"
+```
 
-1. Confirm the output folder contains `textures.cache` (not `textures.cache.tmp`) and that its size is approximately `699 MiB` (`698.96 MiB`).
-2. Create `sdmc:/3ds/gtasa/texcache/` on the SD card if it does not already exist.
-3. Copy `textures.cache` into `sdmc:/3ds/gtasa/texcache/textures.cache`. Do not place `textures.cache` inside `sdmc:/3ds/gtasa/cache/` — the `cache/` directory is reserved for runtime caches (`collision.cache`, `geometry.cache`, and `player/<hash>.cache`).
-4. Launch the installed title on the New Nintendo 3DS and verify that it skips on-console texture conversion and proceeds directly to loading the main menu.
+```sh
+# macOS / Linux
+./texcache-convert ~/gtasa-ps2.iso ~/gtasa-ps2
+```
+
+## Step 3: Copy output to the 3DS SD card
+
+In this guide, `sdmc:/` means the root of the Nintendo 3DS SD card (for example `E:\` when mounted as drive `E:` on Windows):
+
+- **PC 1.0 `textures.cache` only:** Copy `textures.cache` (`~699 MiB`) to `sdmc:/3ds/gtasa/texcache/textures.cache` (not `cache/`).
+- **PC `--prepare-sd` output folder:** Copy the contents of the output folder (`anim/`, `audio/`, `data/`, `models/`, `text/`, `stream.ini`, and `texcache/textures.cache`) into `sdmc:/3ds/gtasa/`.
+- **PS2 `.iso` output folder:** Copy the contents of the output folder (`anim/`, `audio/`, `data/`, `models/`, `text/`, `stream.ini`, and `texcache/textures.cache`, `~283.5 MiB`) into `sdmc:/3ds/gtasa-ps2/`.
+
+When both `sdmc:/3ds/gtasa/` and `sdmc:/3ds/gtasa-ps2/` are installed on the same SD card, the port displays a startup edition picker (and allows switching in **Options -> Game Edition**). Saved games are kept separate per edition.
 
 ## Additional reference
 
 <details>
 <summary>Troubleshooting</summary>
 
-- **Not PC 1.0 warning or missing game files:** Verify that the input path points to the game root folder directly containing `models/`, `data/`, and `audio/` (not `models/` itself and not an outer wrapper folder). If the PC 1.0 check reports mismatched files, downgrade the installation to clean PC US 1.0 first.
-- **Output folder inside the game folder:** `texcache-convert` refuses to write output inside the game directory. Choose a separate output folder such as `C:\gtasa-texcache` on Windows or `~/gtasa-texcache` on macOS/Linux.
-- **Windows SmartScreen ("Windows protected your PC"):** Select **More info**, then **Run anyway**. Also ensure the `.zip` archive was extracted via **Extract All...** before launching `texcache-convert.exe`.
-- **macOS Gatekeeper ("cannot be opened" or "unidentified developer"):** Run `xattr -d com.apple.quarantine ./texcache-convert` and `chmod +x ./texcache-convert` in Terminal inside the extracted folder.
-- **Windows Command Prompt appears stuck mid-conversion:** On older Windows console hosts where QuickEdit mode pauses output when clicking inside the window (the title bar begins with `Select`), press `Enter` or `Esc` to resume output.
-- **Low disk space error:** Free at least `750 MiB` on the local drive holding the output folder before starting conversion, and generate `textures.cache` on the computer's local drive before copying it to the SD card.
+- **Unknown or damaged PS2 `.iso`:** Verify that the file is a clean, uncompressed PlayStation 2 DVD `.iso` image (not `.7z`, `.zip`, `.cso`, or `.chd`) containing a recognized retail `SYSTEM.CNF` serial.
+- **Not PC 1.0 warning or missing game files:** Verify that the input path points to the game root folder directly containing `models/`, `data/`, and `audio/` (not `models/` itself and not an outer wrapper folder). For Steam, RGL, or Retail 1.01/2.0 installs, use interactive mode or `--prepare-sd --patches <JPD_WithPatches.zip>`.
+- **Output folder inside the game folder or non-empty PS2 output:** Choose a new, separate output folder outside the source game directory.
+- **Windows SmartScreen ("Windows protected your PC"):** Select **More info**, then **Run anyway**, after extracting the `.zip` via **Extract All...**.
+- **macOS Gatekeeper ("cannot be opened" or "unidentified developer"):** Run `xattr -d com.apple.quarantine ./texcache-convert` and `chmod +x ./texcache-convert`.
+- **Windows Command Prompt appears stuck mid-conversion:** On older console hosts with QuickEdit mode (title bar starts with `Select`), press `Enter` or `Esc` to resume.
 
 </details>
 
 <details>
 <summary>Advanced command-line flags</summary>
 
-- `-j N`, `--jobs N`: set the number of worker threads (default: every host CPU core).
-- `-i`, `--interactive`: open the guided interactive prompts even when command-line options are supplied.
-- `--rebuild`: ignore an existing completed `textures.cache` in the output folder and reconvert every entry from scratch.
-- `--verify`: optional and slow; re-encodes every committed entry in an existing `textures.cache` at its recorded encoder setting and compares it byte-for-byte against the file:
-  - Windows (PowerShell or Command Prompt): `.\texcache-convert.exe --verify "C:\gtasa-1.0" "C:\gtasa-texcache\textures.cache"`
-  - macOS / Linux: `./texcache-convert --verify ~/gtasa-1.0 ~/gtasa-texcache/textures.cache`
-- `--no-progress`: disable the live progress bar (useful when redirecting output to a log file or non-interactive terminal).
-- `-v`, `--verbose`: print detailed per-archive progress lines.
-- `--encoder SETTING`: developer and benchmarking option only; selects the ETC1 encoder setting (`medium` is the default and matches on-console conversion; `low`, `fast-worst`, `fast-none`, and `fast-all` are also accepted).
+- `-j N`, `--jobs N`: set worker thread count (default: all host CPU cores).
+- `-i`, `--interactive`: open the guided interactive wizard.
+- `--prepare-sd`: copy or downgrade a PC install non-destructively into `OUT_DIR` and generate `OUT_DIR/texcache/textures.cache`.
+- `--patches PATH`: local `JPD_WithPatches.zip` archive or extracted patches folder for PC downgrading.
+- `--no-texcache`: skip ETC1 `textures.cache` generation during PS2 `.iso` conversion or `--prepare-sd`.
+- `--rebuild`: ignore an existing `textures.cache` and reconvert every entry from scratch.
+- `--verify`: re-encode every committed entry in an existing `textures.cache` and compare byte-for-byte.
+- `--plan`: inspect what on-console generation would convert (read-only).
+- `--dump`: decode one entry's source and native mip levels to PNG files.
+- `--only PATH`: convert only the named source archive or TXD (repeatable).
+- `--no-progress`: disable the live progress bar.
+- `-v`, `--verbose`: print detailed per-entry diagnostics.
+- `--encoder SETTING`: select the ETC1 setting (`medium` default matches console; `low`, `fast-worst`, `fast-none`, `fast-all`).
 
 </details>
 
 <details>
 <summary>Build from source (Windows, macOS, Linux)</summary>
 
-Build from source on Intel Macs or when compiling from a local clone. Run the commands for your operating system from the root of this repository. The output folder is created automatically and must be outside the game folder; replace the example paths with your actual folders without `< >` brackets, keep `"..."` quotes around paths containing spaces (with no trailing `\` before `"` on Windows), or omit both paths to launch interactive mode.
-
-### Windows (PC)
-
-Requires Visual Studio with the **Desktop development with C++** workload and CMake (`>= 3.16`). Run in PowerShell:
-
-```powershell
-cmake -S . -B build
-cmake --build build --config Release
-.\build\Release\texcache-convert.exe "C:\gtasa-1.0" "C:\gtasa-texcache"
-```
-
-### macOS
-
-Requires Xcode Command Line Tools and CMake (`>= 3.16`):
+Build from source on Intel Macs or from a local clone. Requires CMake (`>= 3.16`) and a C++17 compiler (Visual Studio Desktop C++ on Windows, Xcode Command Line Tools on macOS, GCC/Clang on Linux):
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(sysctl -n hw.ncpu)
+cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/texcache-convert ~/gtasa-1.0 ~/gtasa-texcache
-```
-
-### Linux
-
-Requires GCC or Clang and CMake (`>= 3.16`):
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
-./build/texcache-convert ~/gtasa-1.0 ~/gtasa-texcache
 ```
 
 </details>
@@ -159,21 +160,9 @@ ctest --test-dir build --output-on-failure
 
 The shared ETC1/ETC1A4 encoder and cache container sources under `core/texcache/` and `core/rg_etc1/` are copied verbatim from [haritos90/gta-sa-3ds](https://github.com/haritos90/gta-sa-3ds) (`port/3ds/texcache/` and `thirdparty/rg_etc1/`) so host conversions remain byte-identical with on-console generation. The upstream commit SHA and SHA-256 digests of all 10 files are recorded in `core/UPSTREAM_SYNC`.
 
-- Verify local `core/` files against `core/UPSTREAM_SYNC`:
-
 ```sh
 bash scripts/sync-core.sh --check
-```
-
-- Verify local `core/` files against both `core/UPSTREAM_SYNC` and a local `gta-sa-3ds` checkout:
-
-```sh
 bash scripts/sync-core.sh --check /path/to/gta-sa-3ds
-```
-
-- Synchronize `core/` and regenerate `core/UPSTREAM_SYNC` from a local `gta-sa-3ds` checkout:
-
-```sh
 bash scripts/sync-core.sh --sync /path/to/gta-sa-3ds
 ```
 
