@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
