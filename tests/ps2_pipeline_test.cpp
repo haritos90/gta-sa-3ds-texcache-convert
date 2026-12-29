@@ -1277,6 +1277,68 @@ void TestCliSmoke(const std::string &cliBin, const fs::path &workDir, const fs::
     }
 }
 
+void TestRealDiscFixedHashes(const fs::path &workDir)
+{
+    // Optional real-disc hash check holding no game data, enabled via environment paths.
+    struct DiscFixture {
+        const char *envVar;
+        const char *serial;
+        const char *name;
+        size_t fileCount;
+        const char *treeSha256;
+    };
+    const DiscFixture fixtures[] = {
+        {"GTASA_TEST_PS2_USA_ISO", "SLUS-20946", "usa-real", 273,
+         "fbae6515a051d32992bcad188dc4d9f63b45f0656646c2287d24b33492a0e813"},
+        {"GTASA_TEST_PS2_PAL_ISO", "SLES-52541", "pal-real", 277,
+         "0c7d76e923d170c882a6a4fefe15631c808d03fa582d77eba533c6d208f89cbf"},
+    };
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i) {
+        const char *isoEnv = std::getenv(fixtures[i].envVar);
+        if (!isoEnv || isoEnv[0] == '\0')
+            continue;
+        const fs::path outDir = workDir / fixtures[i].name;
+        Ps2::PipelineOptions opts;
+        opts.isoPath = isoEnv;
+        opts.outputDirectory = outDir.string();
+        opts.skipTexCache = true;
+
+        Ps2::PipelineSummary summary;
+        std::string err;
+        CHECK(Ps2::ConvertIsoToFolder(opts, &summary, &err));
+        CHECK(summary.disc.serial == fixtures[i].serial);
+        CHECK(summary.disc.verified);
+
+        std::vector<std::string> entries;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(outDir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file(ec))
+                continue;
+            const std::string rel = fs::relative(it->path(), outDir, ec).generic_string();
+            std::string fileSha;
+            std::string hashErr;
+            CHECK(PcDowngrade::HashFile(it->path().string(), true, nullptr, &fileSha, &hashErr));
+            entries.push_back(rel + ":" + fileSha);
+        }
+        std::sort(entries.begin(), entries.end());
+        CHECK(entries.size() == fixtures[i].fileCount);
+
+        std::string joined;
+        for (size_t j = 0; j < entries.size(); ++j) {
+            if (j > 0)
+                joined.push_back('\n');
+            joined += entries[j];
+        }
+        const std::string gotTree = PcDowngrade::Sha256Hex(joined);
+        if (gotTree != fixtures[i].treeSha256) {
+            std::fprintf(stderr, "Real disc hash mismatch (%s): got=%s want=%s\n", fixtures[i].serial,
+                         gotTree.c_str(), fixtures[i].treeSha256);
+        }
+        CHECK(gotTree == fixtures[i].treeSha256);
+        fs::remove_all(outDir, ec);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -1292,6 +1354,8 @@ int main(int argc, char **argv)
 
     if (argc >= 2 && argv[1][0] != '\0')
         TestCliSmoke(argv[1], work.Path(), validIsoPath);
+
+    TestRealDiscFixedHashes(work.Path());
 
     if (gFailures > 0) {
         std::fprintf(stderr, "ps2_pipeline_test: %d check(s) failed\n", gFailures);
