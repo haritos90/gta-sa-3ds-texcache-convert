@@ -12,10 +12,34 @@ const uint32_t IMG_HEADER_BYTES = 8;
 const uint32_t IMG_ENTRY_BYTES = 32;
 const uint32_t MAX_IMG_ENTRIES = 1u << 20;
 
-const uint32_t CRC_NIBBLES[16] = {
-    0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
-    0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
-};
+// CRC-32 tables for four bytes at a time, constant so that any thread may use them:
+// - CRC_TABLES[n] advances a byte that n further bytes follow
+// - an entry combines the constants of its set bits
+#define CRC_BIT(value, bit, constant) (((value) >> (bit)) & 1 ? constant : 0u)
+#define CRC_ENTRY(value, b0, b1, b2, b3, b4, b5, b6, b7)                                                              \
+    (CRC_BIT(value, 0, b0) ^ CRC_BIT(value, 1, b1) ^ CRC_BIT(value, 2, b2) ^ CRC_BIT(value, 3, b3) ^                   \
+     CRC_BIT(value, 4, b4) ^ CRC_BIT(value, 5, b5) ^ CRC_BIT(value, 6, b6) ^ CRC_BIT(value, 7, b7))
+#define CRC_ENTRY_0(value)                                                                                             \
+    CRC_ENTRY(value, 0x77073096u, 0xee0e612cu, 0x076dc419u, 0x0edb8832u, 0x1db71064u, 0x3b6e20c8u, 0x76dc4190u,        \
+              0xedb88320u)
+#define CRC_ENTRY_1(value)                                                                                             \
+    CRC_ENTRY(value, 0x191b3141u, 0x32366282u, 0x646cc504u, 0xc8d98a08u, 0x4ac21251u, 0x958424a2u, 0xf0794f05u,        \
+              0x3b83984bu)
+#define CRC_ENTRY_2(value)                                                                                             \
+    CRC_ENTRY(value, 0x01c26a37u, 0x0384d46eu, 0x0709a8dcu, 0x0e1351b8u, 0x1c26a370u, 0x384d46e0u, 0x709a8dc0u,        \
+              0xe1351b80u)
+#define CRC_ENTRY_3(value)                                                                                             \
+    CRC_ENTRY(value, 0xb8bc6765u, 0xaa09c88bu, 0x8f629757u, 0xc5b428efu, 0x5019579fu, 0xa032af3eu, 0x9b14583du,        \
+              0xed59b63bu)
+#define CRC_4(entry, value) entry(value), entry((value) + 1), entry((value) + 2), entry((value) + 3)
+#define CRC_16(entry, value)                                                                                           \
+    CRC_4(entry, value), CRC_4(entry, (value) + 4), CRC_4(entry, (value) + 8), CRC_4(entry, (value) + 12)
+#define CRC_64(entry, value)                                                                                           \
+    CRC_16(entry, value), CRC_16(entry, (value) + 16), CRC_16(entry, (value) + 32), CRC_16(entry, (value) + 48)
+#define CRC_256(entry) {CRC_64(entry, 0), CRC_64(entry, 64), CRC_64(entry, 128), CRC_64(entry, 192)}
+
+const uint32_t CRC_TABLES[4][256] = {CRC_256(CRC_ENTRY_0), CRC_256(CRC_ENTRY_1), CRC_256(CRC_ENTRY_2),
+                                     CRC_256(CRC_ENTRY_3)};
 
 uint64_t SectorsFor(uint64_t bytes)
 {
@@ -111,12 +135,21 @@ void Buffer::Release()
 uint32_t Crc32(uint32_t crc, const void *data, size_t bytes)
 {
     const uint8_t *bytesIn = (const uint8_t *)data;
+    // One pointer per table spares the ARM11 an index addition per lookup.
+    const uint32_t *table0 = CRC_TABLES[0], *table1 = CRC_TABLES[1];
+    const uint32_t *table2 = CRC_TABLES[2], *table3 = CRC_TABLES[3];
     crc = ~crc;
-    for (size_t i = 0; i < bytes; i++) {
-        crc ^= bytesIn[i];
-        crc = (crc >> 4) ^ CRC_NIBBLES[crc & 15];
-        crc = (crc >> 4) ^ CRC_NIBBLES[crc & 15];
+    for (; bytes && ((uintptr_t)bytesIn & 3); bytes--)
+        crc = (crc >> 8) ^ table0[(crc ^ *bytesIn++) & 255];
+    // The word is read in little-endian order, which every target uses.
+    for (; bytes >= 4; bytes -= 4, bytesIn += 4) {
+        uint32_t word;
+        memcpy(&word, bytesIn, sizeof(word));
+        crc ^= word;
+        crc = table3[crc & 255] ^ table2[(crc >> 8) & 255] ^ table1[(crc >> 16) & 255] ^ table0[crc >> 24];
     }
+    for (; bytes; bytes--)
+        crc = (crc >> 8) ^ table0[(crc ^ *bytesIn++) & 255];
     return ~crc;
 }
 
@@ -351,6 +384,20 @@ bool SlotUsable(const PackSlot &slot)
            slot.nativeSectors == SectorsFor(slot.nativeBytes);
 }
 
+bool SlotInFile(const PackSlot &slot, uint64_t fileBytes)
+{
+    return ((uint64_t)slot.nativeSector + slot.nativeSectors) * SECTOR_BYTES <= fileBytes;
+}
+
+const char *SlotProblem(const PackSlot *slot, uint64_t fileBytes)
+{
+    if (!slot)
+        return "missing or stale entry";
+    if (!SlotUsable(*slot))
+        return "unusable entry";
+    return SlotInFile(*slot, fileBytes) ? NULL : "past the end of the data";
+}
+
 int FindSlot(const PackSlot *slots, uint32_t count, uint32_t sector)
 {
     uint32_t low = 0, high = count;
@@ -362,6 +409,14 @@ int FindSlot(const PackSlot *slots, uint32_t count, uint32_t sector)
             high = middle;
     }
     return low < count && slots[low].sourceSector == sector ? (int)low : -1;
+}
+
+const PackSlot *MatchSlot(const PackSlot *slots, uint32_t count, const char *name, uint32_t sector, uint32_t sectors)
+{
+    for (int i = FindSlot(slots, count, sector); i >= 0 && (uint32_t)i < count && slots[i].sourceSector == sector; i++)
+        if (SlotMatches(slots[i], name, sector, sectors))
+            return &slots[i];
+    return NULL;
 }
 
 void NormalizePath(const char *path, char *output, size_t bytes)
@@ -402,13 +457,17 @@ bool LooseUsesMipmaps(const char *normalizedPath)
     return normalizedPath && strncmp(normalizedPath, "models/grass/", 13) == 0;
 }
 
-// Retain cached mipmap levels for 3D textures while clamping 2D.
-unsigned CachedMipLevels(unsigned levels, unsigned sourceLevels, const char *name, bool fromImg, bool fromMipLoose)
+// Retain cached mipmaps while clamping 2D tiles and single-level alpha textures.
+unsigned CachedMipLevels(unsigned levels, unsigned sourceLevels, const char *name, bool fromImg, bool fromMipLoose,
+                         bool storedAlpha)
 {
     if (levels <= 1)
         return 1;
-    if (fromImg)
-        return IsRadarTextureName(name) ? 1 : levels;
+    if (fromImg) {
+        if (IsRadarTextureName(name) || (storedAlpha && sourceLevels <= 1))
+            return 1;
+        return levels;
+    }
     if (fromMipLoose)
         return levels;
     return sourceLevels > 1 ? levels : 1;

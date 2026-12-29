@@ -1,4 +1,5 @@
 /* clang-format off */
+// gtasa-3ds: altered source; adds pack_etc1_block_shutdown() and scope refcounting
 // File: rg_etc1.h - Fast, high quality ETC1 block packer/unpacker - Rich Geldreich <richgel99@gmail.com>
 // Please see ZLIB license at the end of this file.
 #pragma once
@@ -39,6 +40,11 @@ namespace rg_etc1
 
    // Important: pack_etc1_block_init() must be called before calling pack_etc1_block().
    void pack_etc1_block_init();
+   // gtasa-3ds: release the heap-allocated inverse lookup table when packing finishes.
+   void pack_etc1_block_shutdown();
+   // gtasa-3ds: acquire or release a refcounted hold on the inverse lookup table.
+   bool pack_etc1_block_acquire();
+   void pack_etc1_block_release();
 
    // Packs a 4x4 block of 32bpp RGBA pixels to an 8-byte ETC1 block.
    // 32-bit RGBA pixels must always be arranged as (R,G,B,A) (R first, A last) in memory, independent of platform endianness. A should always be 255.

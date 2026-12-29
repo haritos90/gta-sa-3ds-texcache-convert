@@ -68,6 +68,7 @@ struct Options {
     int encoder = 0;
     FILE *log = stdout;
     bool verbose = false;
+    bool allowOutputInsideGame = false;
     ProgressCallback onProgress;
     std::atomic<bool> *cancel = nullptr;
 };

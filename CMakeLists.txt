@@ -27,12 +27,36 @@ target_include_directories(gtasa_texcache
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/core/rg_etc1)
 
 find_package(Threads REQUIRED)
+
+add_library(gtasa_ps2 STATIC
+  src/ps2/ps2_disc.cpp
+  src/ps2/ps2_models.cpp
+  src/ps2/ps2_textures.cpp
+  src/ps2/ps2_loose.cpp
+  src/ps2/ps2_texts.cpp
+  src/ps2/ps2_audio.cpp)
+set_property(TARGET gtasa_ps2 PROPERTY CXX_STANDARD 17)
+target_include_directories(gtasa_ps2
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/ps2)
+target_link_libraries(gtasa_ps2 PUBLIC Threads::Threads)
+
+add_library(gtasa_pc_downgrade STATIC
+  src/pc_downgrade/jojodiff.cpp
+  src/pc_downgrade/zip_reader.cpp
+  src/pc_downgrade/pc_downgrade.cpp)
+set_property(TARGET gtasa_pc_downgrade PROPERTY CXX_STANDARD 17)
+target_include_directories(gtasa_pc_downgrade
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/pc_downgrade)
+target_link_libraries(gtasa_pc_downgrade PUBLIC Threads::Threads)
+
 add_library(gtasa_texcache_host STATIC
   src/texcache_host.cpp
-  src/texcache_ui.cpp)
+  src/texcache_ui.cpp
+  src/ps2/ps2_pipeline.cpp)
 set_property(TARGET gtasa_texcache_host PROPERTY CXX_STANDARD 17)
 target_include_directories(gtasa_texcache_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(gtasa_texcache_host PUBLIC gtasa_texcache Threads::Threads)
+target_link_libraries(gtasa_texcache_host
+  PUBLIC gtasa_texcache gtasa_ps2 gtasa_pc_downgrade Threads::Threads)
 if(WIN32)
   target_link_libraries(gtasa_texcache_host PUBLIC advapi32)
 endif()
@@ -66,4 +90,29 @@ if(BUILD_TESTING)
     target_link_libraries(texcache_tool_test PRIVATE gtasa_texcache_host)
     add_test(NAME texcache_tool COMMAND texcache_tool_test ${CMAKE_CURRENT_BINARY_DIR}/texcache-tool-work)
   endif()
+
+  add_executable(ps2_world_test tests/ps2_world_test.cpp)
+  set_property(TARGET ps2_world_test PROPERTY CXX_STANDARD 17)
+  target_link_libraries(ps2_world_test PRIVATE gtasa_ps2)
+  add_test(NAME ps2_world COMMAND ps2_world_test)
+
+  add_executable(ps2_loose_texts_test tests/ps2_loose_texts_test.cpp)
+  set_property(TARGET ps2_loose_texts_test PROPERTY CXX_STANDARD 17)
+  target_link_libraries(ps2_loose_texts_test PRIVATE gtasa_ps2)
+  add_test(NAME ps2_loose_texts COMMAND ps2_loose_texts_test)
+
+  add_executable(ps2_audio_test tests/ps2_audio_test.cpp)
+  set_property(TARGET ps2_audio_test PROPERTY CXX_STANDARD 17)
+  target_link_libraries(ps2_audio_test PRIVATE gtasa_ps2)
+  add_test(NAME ps2_audio COMMAND ps2_audio_test)
+
+  add_executable(pc_downgrade_test tests/pc_downgrade_test.cpp)
+  set_property(TARGET pc_downgrade_test PROPERTY CXX_STANDARD 17)
+  target_link_libraries(pc_downgrade_test PRIVATE gtasa_pc_downgrade)
+  add_test(NAME pc_downgrade COMMAND pc_downgrade_test)
+
+  add_executable(ps2_pipeline_test tests/ps2_pipeline_test.cpp)
+  set_property(TARGET ps2_pipeline_test PROPERTY CXX_STANDARD 17)
+  target_link_libraries(ps2_pipeline_test PRIVATE gtasa_texcache_host)
+  add_test(NAME ps2_pipeline COMMAND ps2_pipeline_test $<TARGET_FILE:texcache-convert>)
 endif()

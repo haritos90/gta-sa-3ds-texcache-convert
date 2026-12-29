@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 #include <unordered_set>
 
@@ -68,6 +69,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uint64_t RECOMMENDED_FREE_BYTES = 750ULL * 1024ULL * 1024ULL;
+constexpr uint64_t RECOMMENDED_PS2_FREE_BYTES = 3584ULL * 1024ULL * 1024ULL;
+constexpr uint64_t RECOMMENDED_PC_SD_FREE_BYTES = 5632ULL * 1024ULL * 1024ULL;
 constexpr unsigned MAX_JOBS = 256;
 constexpr size_t MAX_SCAN_ENTRIES = 512;
 
@@ -703,6 +706,46 @@ std::string DefaultSiblingOutput(const std::string &gameDir)
     return parent + sep + base + "-texcache";
 }
 
+std::string DefaultPs2Output(const std::string &isoPath)
+{
+    std::string cleaned = CleanUserPath(isoPath);
+    if (cleaned.empty())
+        return "./gtasa-ps2";
+
+    char sep = (cleaned.find('\\') != std::string::npos) ? '\\' : '/';
+    size_t pos = cleaned.find_last_of("/\\");
+    if (pos == std::string::npos)
+        return "./gtasa-ps2";
+
+    std::string parent = cleaned.substr(0, pos);
+    if (parent.empty())
+        return std::string(1, sep) + "gtasa-ps2";
+    return parent + sep + "gtasa-ps2";
+}
+
+std::string DefaultPcSdOutput(const std::string &gameDir)
+{
+    std::string cleaned = CleanUserPath(gameDir);
+    if (cleaned.empty())
+        return "./gtasa-3ds";
+
+    char sep = (cleaned.find('\\') != std::string::npos) ? '\\' : '/';
+    size_t pos = cleaned.find_last_of("/\\");
+    if (pos == std::string::npos) {
+        if (cleaned == "." || cleaned == ".." || (cleaned.size() == 2 && IsWindowsDrivePrefix(cleaned)))
+            return "./gtasa-3ds";
+        return "./" + cleaned + "-3ds";
+    }
+
+    std::string parent = cleaned.substr(0, pos);
+    std::string base = cleaned.substr(pos + 1);
+    if (base.empty() || base == "." || base == "..")
+        return "./gtasa-3ds";
+    if (parent.empty())
+        return std::string(1, sep) + base + "-3ds";
+    return parent + sep + base + "-3ds";
+}
+
 bool IsPathInsideOrEqual(const std::string &childPath, const std::string &parentDir)
 {
     if (childPath.empty() || parentDir.empty())
@@ -791,13 +834,20 @@ std::vector<std::string> DiscoverSdCardRoots()
     return roots;
 }
 
-std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd)
+std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd,
+                                                  const std::atomic<bool> *cancel)
 {
     std::vector<PathCandidate> found;
     std::unordered_set<std::string> seenGameKeys;
     std::unordered_set<std::string> visitedParents;
 
+    auto isCancelled = [&]() -> bool {
+        return cancel && cancel->load(std::memory_order_relaxed);
+    };
+
     auto probeGame = [&](const std::string &rawPath, const std::string &source) {
+        if (isCancelled())
+            return;
         std::string cleaned = CleanUserPath(rawPath);
         if (cleaned.empty() || !IsDirectoryNoThrow(cleaned))
             return;
@@ -821,11 +871,59 @@ std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd)
         cand.path = resolved;
         cand.source = source;
         cand.inspection = std::move(insp);
+        if (cand.inspection.status == TexCacheHost::GameStatus::CleanPC10) {
+            cand.pcEdition = PcDowngrade::Edition10;
+        } else {
+            PcDowngrade::EditionResult edRes;
+            std::string edErr;
+            if (PcDowngrade::DetectEdition(resolved, &edRes, &edErr, 0, nullptr, cancel))
+                cand.pcEdition = edRes.edition;
+        }
+        if (isCancelled())
+            return;
         found.push_back(std::move(cand));
+    };
+
+    auto probeIsoDir = [&](const std::string &dirPath, const std::string &source) {
+        if (isCancelled() || dirPath.empty() || !IsDirectoryNoThrow(dirPath))
+            return;
+        std::error_code ec;
+        size_t count = 0;
+        for (fs::directory_iterator it(dirPath, fs::directory_options::skip_permission_denied, ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            if (isCancelled() || ++count > MAX_SCAN_ENTRIES)
+                break;
+            std::error_code typeEc;
+            if (!it->is_regular_file(typeEc) || typeEc)
+                continue;
+            std::string filePath = PathToStringNoThrow(it->path());
+            if (filePath.size() < 4)
+                continue;
+            std::string lowerExt = ToLowerAscii(filePath.substr(filePath.size() - 4));
+            if (lowerExt != ".iso")
+                continue;
+            std::string key = DedupeKeyForPath(filePath);
+            if (!seenGameKeys.insert(key).second)
+                continue;
+            Ps2::DiscInfo discInfo;
+            std::string discErr;
+            if (!Ps2::IdentifyDisc(filePath, &discInfo, &discErr))
+                continue;
+            if (!Ps2::IsAcceptedSerial(discInfo.serial))
+                continue;
+            PathCandidate cand;
+            cand.path = filePath;
+            cand.source = source;
+            cand.isIso = true;
+            cand.ps2Disc = std::move(discInfo);
+            found.push_back(std::move(cand));
+        }
     };
 
     if (!cwd.empty()) {
         probeGame(cwd, "Current folder");
+        probeIsoDir(cwd, "Current folder");
+        probeIsoDir(JoinPath(cwd, "ps2"), "Subfolder");
         fs::path cwdPath(cwd);
         fs::path parent = cwdPath.parent_path();
         if (!parent.empty() && parent != cwdPath) {
@@ -948,9 +1046,16 @@ std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd)
 #endif
 
     std::stable_sort(found.begin(), found.end(), [](const PathCandidate &a, const PathCandidate &b) {
-        bool aClean = (a.inspection.status == TexCacheHost::GameStatus::CleanPC10);
-        bool bClean = (b.inspection.status == TexCacheHost::GameStatus::CleanPC10);
-        return aClean && !bClean;
+        auto rank = [](const PathCandidate &c) -> int {
+            if (c.isIso)
+                return 1;
+            if (c.inspection.status == TexCacheHost::GameStatus::CleanPC10)
+                return 0;
+            if (c.pcEdition != PcDowngrade::EditionUnknown)
+                return 2;
+            return 3;
+        };
+        return rank(a) < rank(b);
     });
     return found;
 }
@@ -998,6 +1103,101 @@ std::vector<OutputCandidate> DiscoverOutputCandidates(const std::string &gameDir
 
     if (!cwd.empty()) {
         std::string cwdOut = JoinPath(cwd, "texcache-out");
+        addCandidate(cwdOut, "Subfolder in current directory", false, false);
+    }
+
+    return out;
+}
+
+std::vector<OutputCandidate> DiscoverPs2OutputCandidates(const std::string &isoPath, const std::string &cwd)
+{
+    std::vector<OutputCandidate> out;
+    std::unordered_set<std::string> seen;
+
+    auto addCandidate = [&](const std::string &path, const std::string &label, bool isSd, bool recommended) {
+        std::string cleaned = CleanUserPath(path);
+        if (cleaned.empty())
+            return;
+        std::string key = DedupeKeyForPath(cleaned);
+        if (!seen.insert(key).second)
+            return;
+        OutputCandidate c;
+        c.path = cleaned;
+        c.label = label;
+        c.isSdCard = isSd;
+        c.recommended = recommended;
+        out.push_back(std::move(c));
+    };
+
+    std::string resolvedIso = CleanUserPath(isoPath);
+    if (!resolvedIso.empty() && IsRegularFileNoThrow(resolvedIso)) {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(fs::path(resolvedIso), ec);
+        std::string canonStr = ec ? std::string() : PathToStringNoThrow(canon);
+        if (!canonStr.empty())
+            resolvedIso = canonStr;
+    }
+
+    addCandidate(DefaultPs2Output(resolvedIso.empty() ? isoPath : resolvedIso),
+                 "Fast local folder (recommended)", false, true);
+
+    std::vector<std::string> sdRoots = DiscoverSdCardRoots();
+    for (const std::string &root : sdRoots) {
+        std::string sdTarget = JoinPath(JoinPath(root, "3ds"), "gtasa-ps2");
+        addCandidate(sdTarget, "Detected 3DS SD card (direct - slower than local drive)", true, false);
+    }
+
+    if (!cwd.empty()) {
+        std::string cwdOut = JoinPath(cwd, "gtasa-ps2");
+        addCandidate(cwdOut, "Subfolder in current directory", false, false);
+    }
+
+    return out;
+}
+
+std::vector<OutputCandidate> DiscoverPcSdOutputCandidates(const std::string &gameDir, const std::string &cwd)
+{
+    std::vector<OutputCandidate> out;
+    std::unordered_set<std::string> seen;
+
+    std::string resolvedGame = CleanUserPath(gameDir);
+    if (!resolvedGame.empty() &&
+        (resolvedGame == "." || resolvedGame == ".." || IsDirectoryNoThrow(resolvedGame))) {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(fs::path(resolvedGame), ec);
+        std::string canonStr = ec ? std::string() : PathToStringNoThrow(canon);
+        if (!canonStr.empty())
+            resolvedGame = canonStr;
+    }
+
+    auto addCandidate = [&](const std::string &path, const std::string &label, bool isSd, bool recommended) {
+        std::string cleaned = CleanUserPath(path);
+        if (cleaned.empty())
+            return;
+        if (!resolvedGame.empty() && IsPathInsideOrEqual(cleaned, resolvedGame))
+            return;
+        std::string key = DedupeKeyForPath(cleaned);
+        if (!seen.insert(key).second)
+            return;
+        OutputCandidate c;
+        c.path = cleaned;
+        c.label = label;
+        c.isSdCard = isSd;
+        c.recommended = recommended;
+        out.push_back(std::move(c));
+    };
+
+    addCandidate(DefaultPcSdOutput(resolvedGame.empty() ? gameDir : resolvedGame),
+                 "Fast local folder (recommended)", false, true);
+
+    std::vector<std::string> sdRoots = DiscoverSdCardRoots();
+    for (const std::string &root : sdRoots) {
+        std::string sdTarget = JoinPath(JoinPath(root, "3ds"), "gtasa");
+        addCandidate(sdTarget, "Detected 3DS SD card (direct - slower than local drive)", true, false);
+    }
+
+    if (!cwd.empty()) {
+        std::string cwdOut = JoinPath(cwd, "gtasa-3ds");
         addCandidate(cwdOut, "Subfolder in current directory", false, false);
     }
 
@@ -1534,6 +1734,123 @@ void ProgressPrinter::Finish()
     }
 }
 
+StageProgressPrinter::StageProgressPrinter(const ConsoleGuard &console, bool enabled)
+    : console_(console), enabled_(enabled)
+{
+}
+
+StageProgressPrinter::~StageProgressPrinter()
+{
+    Finish();
+}
+
+void StageProgressPrinter::Update(const std::string &stageTitle, uint32_t completed, uint32_t total,
+                                  double elapsedSeconds, const std::string &label)
+{
+    if (!enabled_)
+        return;
+    std::lock_guard<std::mutex> guard(mutex_);
+
+    bool stageChanged = (stageTitle != lastStage_);
+    if (stageChanged) {
+        if (lineActive_) {
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+            lineActive_ = false;
+            lastColumns_ = 0;
+        }
+        lastStage_ = stageTitle;
+        lastMilestoneBucket_ = -1;
+        prevCompleted_ = 0;
+        drewOnce_ = false;
+    } else if (completed < prevCompleted_) {
+        lastMilestoneBucket_ = -1;
+    }
+    prevCompleted_ = completed;
+
+    unsigned pct = 0;
+    if (total > 0) {
+        if (completed >= total)
+            pct = 100;
+        else {
+            pct = (unsigned)(((uint64_t)completed * 100ULL) / (uint64_t)total);
+            if (pct >= 100)
+                pct = 99;
+        }
+    }
+    bool atEnd = (total > 0 && completed >= total);
+
+    std::string cleanLabel = SanitizeLabel(label);
+    std::string line = stageTitle;
+    if (total > 1) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " %3u%% (%u/%u)", pct, completed, total);
+        line += buf;
+    }
+    if (elapsedSeconds >= 0.5)
+        line += "  " + FormatDuration(elapsedSeconds);
+    if (!cleanLabel.empty())
+        line += "  " + cleanLabel;
+
+    if (console_.StdoutIsTty()) {
+        auto now = std::chrono::steady_clock::now();
+        if (drewOnce_ && !stageChanged && !atEnd) {
+            auto elapsedMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastDraw_).count();
+            if (elapsedMs < 50)
+                return;
+        }
+        unsigned width = console_.TerminalWidth();
+        if (DisplayColumns(line) > width)
+            line = TruncateTail(line, width);
+        unsigned cols = DisplayColumns(line);
+        std::fputc('\r', stdout);
+        std::fwrite(line.data(), 1, line.size(), stdout);
+        if (console_.SupportsColor()) {
+            std::fputs("\x1b[K", stdout);
+        } else if (cols < lastColumns_) {
+            for (unsigned k = cols; k < lastColumns_; k++)
+                std::fputc(' ', stdout);
+        }
+        if (atEnd) {
+            std::fputc('\n', stdout);
+            lineActive_ = false;
+            lastColumns_ = 0;
+        } else {
+            lineActive_ = true;
+            lastColumns_ = cols;
+        }
+        std::fflush(stdout);
+        drewOnce_ = true;
+        lastDraw_ = now;
+        return;
+    }
+
+    int bucket = (total > 1) ? (int)(pct / 25u) : (atEnd ? 4 : 0);
+    if (stageChanged || atEnd || (total > 1 && bucket > lastMilestoneBucket_ && pct >= 25)) {
+        if (stageChanged && total > 1 && completed == 0) {
+            std::printf("%s...\n", stageTitle.c_str());
+        } else {
+            std::printf("%s\n", TruncateTail(line, 100).c_str());
+        }
+        std::fflush(stdout);
+        lastMilestoneBucket_ = std::max(lastMilestoneBucket_, bucket);
+    }
+}
+
+void StageProgressPrinter::Finish()
+{
+    if (!enabled_)
+        return;
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (lineActive_) {
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+        lineActive_ = false;
+        lastColumns_ = 0;
+    }
+}
+
 void PrintStepHeader(const ConsoleGuard &console, const std::string &title)
 {
     if (console.SupportsColor()) {
@@ -1609,47 +1926,171 @@ void PrintCompletionSummary(const ConsoleGuard &console, const TexCacheHost::Sum
     std::fflush(stdout);
 }
 
-WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *outOptions)
+void PrintPs2CompletionSummary(const ConsoleGuard &console, const Ps2::PipelineSummary &summary,
+                               const std::string &outputDir)
+{
+    uint64_t totalArchiveEntries = 0;
+    for (const auto &a : summary.archives)
+        totalArchiveEntries += a.entriesWritten;
+
+    std::printf("\n");
+    PrintStepHeader(console, "PS2 disc conversion complete");
+    std::printf("  Disc:        %s (VER %s, %s)\n", summary.disc.serial.c_str(),
+                summary.disc.version.empty() ? "unknown" : summary.disc.version.c_str(),
+                summary.disc.region.empty() ? "unknown" : summary.disc.region.c_str());
+    std::printf("  Output dir:  %s\n", outputDir.c_str());
+    std::printf("  Elapsed:     %s\n", FormatDuration(summary.seconds).c_str());
+    std::printf("  Archives:    %u IMG archives (%llu entries)\n", (unsigned)summary.archives.size(),
+                (unsigned long long)totalArchiveEntries);
+    std::printf("  Data files:  %u copied, %u loose TXDs (%u textures), %u language(s)\n",
+                summary.directFilesCopied, summary.looseDictionaries, summary.looseTextures,
+                (unsigned)summary.texts.size());
+    std::printf("  Audio:       %u configs, %u SFX packs, %u stream packs (%u tracks)\n",
+                (unsigned)summary.audio.configSizes.size(), (unsigned)summary.audio.sfxSizes.size(),
+                (unsigned)summary.audio.streamSizes.size(), summary.audio.tracksConverted);
+    std::printf("  File audit:  %u/%u required files present", summary.auditPresent,
+                summary.auditRequiredTotal);
+    if (summary.auditMissingLanguages > 0)
+        std::printf(" (%u non-English language(s) absent on this disc)", summary.auditMissingLanguages);
+    std::printf("\n");
+
+    if (summary.texCacheBuilt) {
+        std::string cachePath = JoinPath(JoinPath(outputDir, "texcache"), TexCacheHost::CACHE_FILE);
+        std::printf("  TexCache:    %s (%s, %u dictionaries, %u textures)\n", cachePath.c_str(),
+                    FormatBytes(summary.texCache.cacheBytes).c_str(), summary.texCache.dictionaries,
+                    summary.texCache.textures);
+    } else {
+        std::printf("  TexCache:    skipped (--no-texcache)\n");
+    }
+
+    std::vector<std::string> sdRoots = DiscoverSdCardRoots();
+    bool alreadyOnSd = false;
+    for (const std::string &root : sdRoots) {
+        std::string sdPs2Dir = JoinPath(JoinPath(root, "3ds"), "gtasa-ps2");
+        if (IsPathInsideOrEqual(outputDir, sdPs2Dir)) {
+            alreadyOnSd = true;
+            break;
+        }
+    }
+
+    std::printf("\n");
+    if (alreadyOnSd) {
+        std::printf("Next step: Safely eject your 3DS SD card and launch GTA: San Andreas on your New 3DS.\n");
+    } else if (!sdRoots.empty()) {
+        std::string sdDest = JoinPath(JoinPath(sdRoots[0], "3ds"), "gtasa-ps2");
+        std::printf("Next step: Copy the contents of this folder to your detected 3DS SD card:\n  %s\n",
+                    sdDest.c_str());
+    } else {
+        std::printf("Next step: Copy this folder to SD:/3ds/gtasa-ps2/\n");
+    }
+    std::fflush(stdout);
+}
+
+void PrintPcSdCompletionSummary(const ConsoleGuard &console, const PcDowngrade::Result &downgrade,
+                                const TexCacheHost::Summary *texCache, const std::string &outputDir)
+{
+    std::printf("\n");
+    PrintStepHeader(console, "PC 3DS folder preparation complete");
+    std::printf("  Source ed.:  %s -> PC 1.0 (3DS layout)\n", PcDowngrade::EditionName(downgrade.edition));
+    std::printf("  Output dir:  %s\n", outputDir.c_str());
+    std::printf("  Game files:  %d patched, %d copied, %d skipped (%s)\n", downgrade.patchedFiles,
+                downgrade.copiedFiles, downgrade.skippedFiles,
+                FormatBytes((uint64_t)(downgrade.bytesWritten > 0 ? downgrade.bytesWritten : 0)).c_str());
+    if (texCache) {
+        std::string cachePath = JoinPath(JoinPath(outputDir, "texcache"), TexCacheHost::CACHE_FILE);
+        std::printf("  TexCache:    %s (%s, %u dictionaries, %u textures)\n", cachePath.c_str(),
+                    FormatBytes(texCache->cacheBytes).c_str(), texCache->dictionaries, texCache->textures);
+    } else {
+        std::printf("  TexCache:    skipped (--no-texcache)\n");
+    }
+
+    std::vector<std::string> sdRoots = DiscoverSdCardRoots();
+    bool alreadyOnSd = false;
+    for (const std::string &root : sdRoots) {
+        std::string sdDir = JoinPath(JoinPath(root, "3ds"), "gtasa");
+        if (IsPathInsideOrEqual(outputDir, sdDir)) {
+            alreadyOnSd = true;
+            break;
+        }
+    }
+
+    std::printf("\n");
+    if (alreadyOnSd) {
+        std::printf("Next step: Safely eject your 3DS SD card and launch GTA: San Andreas on your New 3DS.\n");
+    } else if (!sdRoots.empty()) {
+        std::string sdDest = JoinPath(JoinPath(sdRoots[0], "3ds"), "gtasa");
+        std::printf("Next step: Copy the contents of this folder to your detected 3DS SD card:\n  %s\n",
+                    sdDest.c_str());
+    } else {
+        std::printf("Next step: Copy this folder to SD:/3ds/gtasa/\n");
+    }
+    std::fflush(stdout);
+}
+
+WizardStatus RunInteractiveWizard(ConsoleGuard &console, WizardPlan *outPlan)
 {
     const char *dash = console.SupportsUnicode() ? "\xe2\x80\x94" : "-";
-    PrintStepHeader(console, std::string("GTA: San Andreas 3DS ") + dash + " Texture Cache Converter");
-    std::printf("Converts PC GTA: San Andreas textures into %s for New 3DS.\n", TexCacheHost::CACHE_FILE);
-    std::printf("Your PC game folder is read-only and will not be modified.\n\n");
+    PrintStepHeader(console, std::string("GTA: San Andreas 3DS ") + dash + " Data & Texture Cache Converter");
+    std::printf("Prepares a PC GTA: San Andreas folder or PlayStation 2 .iso disc image for New 3DS.\n");
+    std::printf("Your source folder or .iso file is strictly read-only and will not be modified.\n\n");
 
     std::string cwd = CurrentWorkingDirectory();
-    std::vector<PathCandidate> gameCandidates = DiscoverGameCandidates(cwd);
-    bool hasDefaultGame =
-        !gameCandidates.empty() && gameCandidates[0].inspection.status == TexCacheHost::GameStatus::CleanPC10;
+    std::vector<PathCandidate> gameCandidates = DiscoverGameCandidates(cwd, &console.CancelFlag());
+    if (console.IsCancelled())
+        return WizardStatus::Quit;
+    bool hasDefaultGame = !gameCandidates.empty() &&
+                          (gameCandidates[0].isIso ||
+                           gameCandidates[0].inspection.status == TexCacheHost::GameStatus::CleanPC10);
 
-    // Step 1: Select downgraded PC 1.0 GTA San Andreas folder.
-    std::string selectedGameDir;
-    PrintStepHeader(console, "1/3 Select downgraded PC 1.0 GTA San Andreas folder");
-    std::printf("Pick your downgraded PC 1.0 GTA San Andreas folder (the folder containing 'models', 'data', and 'audio').\n");
+    // Step 1: Select PC GTA San Andreas folder or PS2 .iso disc image.
+    WizardPlan plan;
+    plan.jobs = outPlan->jobs;
+    plan.encoder = outPlan->encoder;
+    plan.rebuild = outPlan->rebuild;
+    plan.skipTexCache = outPlan->skipTexCache;
+    plan.patchesPath = outPlan->patchesPath;
+
+    PrintStepHeader(console, "1/3 Select PC game folder or PS2 .iso image");
+    std::printf("Pick a PC GTA: San Andreas folder (PC 1.0, Steam, RGL, Retail) or a PS2 .iso disc image.\n");
     if (!gameCandidates.empty()) {
-        std::printf("Type a number from the list below, or drag-and-drop a folder into this window and press Enter:\n\n");
+        std::printf("Type a number from the list below, or drag-and-drop a folder or .iso file and press Enter:\n\n");
         for (size_t i = 0; i < gameCandidates.size(); i++) {
             const PathCandidate &c = gameCandidates[i];
-            bool clean = (c.inspection.status == TexCacheHost::GameStatus::CleanPC10);
             std::printf("  [%u] %s\n", (unsigned)(i + 1), c.path.c_str());
-            if (console.SupportsColor()) {
-                std::printf("      %s (%s)\n",
-                            clean ? "\x1b[32m[Clean PC 1.0 - ready]\x1b[0m"
-                                  : "\x1b[33m[Not PC 1.0 yet - downgrade first]\x1b[0m",
-                            c.source.c_str());
+            if (c.isIso) {
+                std::string badge = "[PS2 ISO " + c.ps2Disc.serial +
+                                    (c.ps2Disc.region.empty() ? "" : (" - " + c.ps2Disc.region)) + "]";
+                if (console.SupportsColor())
+                    std::printf("      \x1b[36m%s\x1b[0m (%s)\n", badge.c_str(), c.source.c_str());
+                else
+                    std::printf("      %s (%s)\n", badge.c_str(), c.source.c_str());
+            } else if (c.inspection.status == TexCacheHost::GameStatus::CleanPC10) {
+                if (console.SupportsColor())
+                    std::printf("      \x1b[32m[Clean PC 1.0 - ready]\x1b[0m (%s)\n", c.source.c_str());
+                else
+                    std::printf("      [Clean PC 1.0 - ready] (%s)\n", c.source.c_str());
+            } else if (c.pcEdition != PcDowngrade::EditionUnknown && c.pcEdition != PcDowngrade::Edition10) {
+                std::string badge = std::string("[") + PcDowngrade::EditionName(c.pcEdition) +
+                                    " - can auto-downgrade]";
+                if (console.SupportsColor())
+                    std::printf("      \x1b[33m%s\x1b[0m (%s)\n", badge.c_str(), c.source.c_str());
+                else
+                    std::printf("      %s (%s)\n", badge.c_str(), c.source.c_str());
             } else {
-                std::printf("      %s (%s)\n",
-                            clean ? "[Clean PC 1.0 - ready]" : "[Not PC 1.0 yet - downgrade first]",
-                            c.source.c_str());
+                if (console.SupportsColor())
+                    std::printf("      \x1b[33m[Unverified PC folder]\x1b[0m (%s)\n", c.source.c_str());
+                else
+                    std::printf("      [Unverified PC folder] (%s)\n", c.source.c_str());
             }
         }
-        std::printf("  [M] Enter a different folder path (or drag-and-drop a folder here)\n\n");
+        std::printf("  [M] Enter a different folder or .iso path (or drag-and-drop here)\n\n");
     } else {
-        std::printf("No GTA San Andreas installation was detected automatically.\n");
-        std::printf("Type the folder path, or drag-and-drop the folder into this window and press Enter.\n");
+        std::printf("No GTA: San Andreas folder or PS2 .iso was detected automatically.\n");
+        std::printf("Type the path, or drag-and-drop a game folder or PS2 .iso into this window and press Enter.\n");
 #ifdef _WIN32
-        std::printf("Example: C:\\gtasa-1.0\n\n");
+        std::printf("Examples: C:\\gtasa-1.0  or  C:\\Games\\gtasa-ps2.iso\n\n");
 #else
-        std::printf("Example: ~/gtasa-1.0\n\n");
+        std::printf("Examples: ~/gtasa-1.0  or  ~/gtasa-ps2.iso\n\n");
 #endif
     }
 
@@ -1657,11 +2098,11 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
         if (console.IsCancelled())
             return WizardStatus::Quit;
         if (hasDefaultGame) {
-            std::printf("Game folder [1] (or 'q' to quit): ");
+            std::printf("Source [1] (or 'q' to quit): ");
         } else if (!gameCandidates.empty()) {
-            std::printf("Game folder (1-%u, path, or 'q' to quit): ", (unsigned)gameCandidates.size());
+            std::printf("Source (1-%u, path, or 'q' to quit): ", (unsigned)gameCandidates.size());
         } else {
-            std::printf("Game folder path (or 'q' to quit): ");
+            std::printf("Source path (or 'q' to quit): ");
         }
         std::fflush(stdout);
 
@@ -1678,11 +2119,11 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
             if (hasDefaultGame) {
                 chosen = gameCandidates[0].path;
             } else {
-                PrintError(console, "Please choose a folder or drag-and-drop it into this window.");
+                PrintError(console, "Please choose a source or drag-and-drop a folder or .iso file here.");
                 continue;
             }
         } else if (EqualsNoCase(trimmed, "m")) {
-            std::printf("Paste or drag-and-drop the GTA San Andreas folder path: ");
+            std::printf("Paste or drag-and-drop the PC game folder or PS2 .iso path: ");
             std::fflush(stdout);
             if (!ReadLineFromStdin(&line) || console.IsCancelled())
                 return WizardStatus::Quit;
@@ -1698,11 +2139,30 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
                 chosen = gameCandidates[idx - 1].path;
             } else {
                 PrintError(console, "Please enter a number between 1 and " +
-                                        std::to_string(gameCandidates.size()) + ", or paste a folder path.");
+                                        std::to_string(gameCandidates.size()) + ", or paste a path.");
                 continue;
             }
         } else {
             chosen = ExpandHomePath(CleanUserPath(line));
+        }
+
+        // Check for PS2 ISO file first.
+        if (Ps2::IsIsoInputPath(chosen)) {
+            Ps2::DiscInfo discInfo;
+            std::string discErr;
+            if (!Ps2::ValidateDisc(chosen, &discInfo, &discErr)) {
+                PrintError(console, discErr);
+                continue;
+            }
+            if (!discInfo.warning.empty())
+                PrintWarning(console, discInfo.warning);
+            std::printf("Selected PS2 ISO: %s (%s, VER %s, %s)\n", chosen.c_str(), discInfo.serial.c_str(),
+                        discInfo.version.empty() ? "unknown" : discInfo.version.c_str(),
+                        discInfo.region.empty() ? "unknown" : discInfo.region.c_str());
+            plan.mode = WizardMode::Ps2Iso;
+            plan.inputPath = chosen;
+            plan.detectedPs2Disc = std::move(discInfo);
+            break;
         }
 
         TexCacheHost::GameInspection insp = TexCacheHost::InspectGameDirectory(chosen);
@@ -1716,20 +2176,65 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
         }
 
         if (insp.status == TexCacheHost::GameStatus::Missing) {
-            PrintError(console, "Folder not found: " + chosen);
+            PrintError(console, "Path not found: " + chosen);
             continue;
         }
         if (insp.status == TexCacheHost::GameStatus::NotDirectory) {
-            PrintError(console, "Not a folder: " + chosen);
+            PrintError(console, "Not a folder or PS2 .iso disc image: " + chosen);
             continue;
         }
         if (insp.status == TexCacheHost::GameStatus::NotGameFolder) {
             PrintError(console, "This folder does not contain GTA San Andreas game data (missing models/gta3.img). "
-                                "Pick the folder containing 'models', 'data', and 'audio'.");
+                                "Pick the folder containing 'models', 'data', and 'audio', or a PS2 .iso file.");
             continue;
         }
 
         std::string resolved = insp.normalizedPath.empty() ? chosen : insp.normalizedPath;
+        PcDowngrade::EditionResult edRes;
+        std::string edErr;
+        if (!PcDowngrade::DetectEdition(resolved, &edRes, &edErr, 0, nullptr, &console.CancelFlag()))
+            edRes.edition = PcDowngrade::EditionUnknown;
+        if (console.IsCancelled())
+            return WizardStatus::Quit;
+        plan.detectedPcEdition = edRes.edition;
+
+        if (edRes.edition != PcDowngrade::EditionUnknown && edRes.edition != PcDowngrade::Edition10) {
+            std::printf("Detected %s (%s).\n", PcDowngrade::EditionName(edRes.edition), edRes.detail.c_str());
+            if (PcDowngrade::EditionNeedsProvider(edRes.edition, true)) {
+                std::string cachedZip = PcDowngrade::DefaultCachePath();
+                bool hasLocalPatches = !plan.patchesPath.empty() ||
+                                       (!cachedZip.empty() && IsRegularFileNoThrow(cachedZip));
+                if (!hasLocalPatches) {
+                    std::printf("Downgrading this edition requires %s.\n", PcDowngrade::DEFAULT_PATCHES_FILE);
+                    std::printf("Download URL: %s\n", PcDowngrade::DEFAULT_PATCHES_URL);
+                    if (!cachedZip.empty())
+                        std::printf("Cache path:   %s\n", cachedZip.c_str());
+                    std::printf("Drag-and-drop %s (or an extracted patches folder), or press Enter to pick another source: ",
+                                PcDowngrade::DEFAULT_PATCHES_FILE);
+                    std::fflush(stdout);
+                    std::string patchLine;
+                    if (!ReadLineFromStdin(&patchLine) || console.IsCancelled())
+                        return WizardStatus::Quit;
+                    std::string patchPath = ExpandHomePath(CleanUserPath(patchLine));
+                    if (patchPath.empty())
+                        continue;
+                    PcDowngrade::PatchSourceOptions pOpts;
+                    pOpts.path = patchPath;
+                    std::string pErr;
+                    if (!PcDowngrade::OpenPatchProvider(pOpts, &pErr)) {
+                        PrintError(console, pErr);
+                        continue;
+                    }
+                    plan.patchesPath = patchPath;
+                } else if (plan.patchesPath.empty()) {
+                    std::printf("Using cached patches: %s\n", cachedZip.c_str());
+                }
+            }
+            plan.mode = WizardMode::PcPrepareSd;
+            plan.inputPath = resolved;
+            break;
+        }
+
         if (insp.status == TexCacheHost::GameStatus::UnverifiedOrModified) {
             PrintWarning(console, "This folder does not match a clean PC 1.0 install.");
             if (!insp.detail.empty())
@@ -1746,15 +2251,28 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
         } else {
             std::printf("Selected: %s\n", resolved.c_str());
         }
-        selectedGameDir = resolved;
+        plan.mode = WizardMode::PcTexCache;
+        plan.inputPath = resolved;
         break;
     }
 
-    // Step 2: Select output folder for textures.cache.
+    // Step 2: Select output folder.
     std::printf("\n");
-    PrintStepHeader(console, "2/3 Select output folder for textures.cache");
-    std::printf("Choose where to write %s (must be outside your game folder).\n", TexCacheHost::CACHE_FILE);
-    std::vector<OutputCandidate> outCandidates = DiscoverOutputCandidates(selectedGameDir, cwd);
+    std::vector<OutputCandidate> outCandidates;
+    if (plan.mode == WizardMode::Ps2Iso) {
+        PrintStepHeader(console, "2/3 Select output folder for converted PS2 game data");
+        std::printf("Choose a new or empty folder to write the converted 3DS game folder (copy to SD:/3ds/gtasa-ps2/).\n");
+        outCandidates = DiscoverPs2OutputCandidates(plan.inputPath, cwd);
+    } else if (plan.mode == WizardMode::PcPrepareSd) {
+        PrintStepHeader(console, "2/3 Select output folder for downgraded 3DS game data");
+        std::printf("Choose a folder outside your PC install to write downgraded 3DS files (copy to SD:/3ds/gtasa/).\n");
+        outCandidates = DiscoverPcSdOutputCandidates(plan.inputPath, cwd);
+    } else {
+        PrintStepHeader(console, "2/3 Select output folder for textures.cache");
+        std::printf("Choose where to write %s (must be outside your game folder).\n", TexCacheHost::CACHE_FILE);
+        outCandidates = DiscoverOutputCandidates(plan.inputPath, cwd);
+    }
+
     if (!outCandidates.empty()) {
         std::printf("Type a number from the list below, or drag-and-drop a folder into this window and press Enter:\n\n");
         for (size_t i = 0; i < outCandidates.size(); i++) {
@@ -1816,25 +2334,54 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
             continue;
         }
 
-        bool stripped = false;
-        std::string normOut = TexCacheHost::NormalizeOutputDirectory(chosen, &stripped);
-        if (normOut.empty()) {
-            PrintError(console, "Please enter a valid output folder path.");
-            continue;
-        }
-        if (stripped)
-            std::printf("Note: stripped filename; output folder is %s\n", normOut.c_str());
-
-        if (IsPathInsideOrEqual(normOut, selectedGameDir)) {
-            PrintError(console, "Output folder cannot be inside the game folder. "
-                                "Pick a separate folder so your PC game files stay untouched.");
-            continue;
+        std::string normOut = chosen;
+        if (plan.mode == WizardMode::PcTexCache) {
+            bool stripped = false;
+            normOut = TexCacheHost::NormalizeOutputDirectory(chosen, &stripped);
+            if (normOut.empty()) {
+                PrintError(console, "Please enter a valid output folder path.");
+                continue;
+            }
+            if (stripped)
+                std::printf("Note: stripped filename; output folder is %s\n", normOut.c_str());
         }
 
+        if (plan.mode == WizardMode::Ps2Iso) {
+            std::error_code stEc;
+            fs::file_status st = fs::status(fs::path(normOut), stEc);
+            if (!stEc && fs::exists(st)) {
+                if (!fs::is_directory(st)) {
+                    PrintError(console, "Output path already exists and is not a folder: " + normOut);
+                    continue;
+                }
+                std::error_code itEc;
+                fs::directory_iterator it(fs::path(normOut), itEc);
+                if (!itEc && it != fs::directory_iterator()) {
+                    PrintError(console, "Output folder already exists and is not empty. Choose a new or empty folder.");
+                    continue;
+                }
+            }
+        } else {
+            if (IsPathInsideOrEqual(normOut, plan.inputPath)) {
+                PrintError(console, "Output folder cannot be inside the game folder. "
+                                    "Pick a separate folder so your PC game files stay untouched.");
+                continue;
+            }
+        }
+
+        uint64_t needBytes = RECOMMENDED_FREE_BYTES;
+        const char *needDesc = "750 MiB is recommended for textures.cache";
+        if (plan.mode == WizardMode::Ps2Iso) {
+            needBytes = RECOMMENDED_PS2_FREE_BYTES;
+            needDesc = "3.5 GiB is recommended for converted PS2 data + textures.cache";
+        } else if (plan.mode == WizardMode::PcPrepareSd) {
+            needBytes = RECOMMENDED_PC_SD_FREE_BYTES;
+            needDesc = "5.5 GiB is recommended for downgraded PC files + textures.cache";
+        }
         uint64_t freeBytes = 0;
-        if (TexCacheHost::QueryFreeDiskBytes(normOut, &freeBytes) && freeBytes < RECOMMENDED_FREE_BYTES) {
-            PrintWarning(console, "Only " + FormatBytes(freeBytes) + " free at " + normOut +
-                                      " (at least 750 MiB is recommended for textures.cache).");
+        if (TexCacheHost::QueryFreeDiskBytes(normOut, &freeBytes) && freeBytes < needBytes) {
+            PrintWarning(console, "Only " + FormatBytes(freeBytes) + " free at " + normOut + " (at least " +
+                                      needDesc + ").");
             std::printf("Continue anyway? [y/N]: ");
             std::fflush(stdout);
             std::string answer;
@@ -1849,43 +2396,69 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
         break;
     }
 
-    // Step 3: Confirm settings and allow adjusting threads or rebuild mode.
+    // Step 3: Confirm settings.
     unsigned defaultCores = std::max(1u, std::thread::hardware_concurrency());
-    std::string targetCacheFile = JoinPath(selectedOutputDir, TexCacheHost::CACHE_FILE);
-
     for (;;) {
         if (console.IsCancelled())
             return WizardStatus::Quit;
 
-        bool existingCache = IsRegularFileNoThrow(targetCacheFile);
-        uint64_t existingSize = 0;
-        if (existingCache) {
-            std::error_code sizeEc;
-            existingSize = fs::file_size(targetCacheFile, sizeEc);
-            if (sizeEc)
-                existingSize = 0;
-        }
-
         std::printf("\n");
         PrintStepHeader(console, "3/3 Confirm settings");
-        std::printf("  Game folder:    %s\n", selectedGameDir.c_str());
-        std::printf("  Output file:    %s\n", targetCacheFile.c_str());
-        if (outOptions->jobs == 0) {
-            std::printf("  Worker threads: %u (all cores)\n", defaultCores);
+        if (plan.mode == WizardMode::Ps2Iso) {
+            std::printf("  Source ISO:     %s (%s)\n", plan.inputPath.c_str(), plan.detectedPs2Disc.serial.c_str());
+            std::printf("  Output folder:  %s\n", selectedOutputDir.c_str());
+            if (plan.jobs == 0)
+                std::printf("  Worker threads: %u (all cores)\n", defaultCores);
+            else
+                std::printf("  Worker threads: %u (custom)\n", plan.jobs);
+            std::printf("  Texture cache:  %s\n",
+                        plan.skipTexCache ? "Skip (--no-texcache)"
+                                          : "Generate texcache/textures.cache (recommended)");
+            std::printf("\nPress Enter to start, 'j' for threads, 't' to toggle texture cache, or 'q' to quit: ");
+        } else if (plan.mode == WizardMode::PcPrepareSd) {
+            std::printf("  Source folder:  %s (%s)\n", plan.inputPath.c_str(),
+                        PcDowngrade::EditionName(plan.detectedPcEdition));
+            std::printf("  Output folder:  %s\n", selectedOutputDir.c_str());
+            if (PcDowngrade::EditionNeedsProvider(plan.detectedPcEdition, true)) {
+                std::string pSrc = plan.patchesPath.empty() ? PcDowngrade::DefaultCachePath() : plan.patchesPath;
+                std::printf("  Patches:        %s\n", pSrc.c_str());
+            }
+            if (plan.jobs == 0)
+                std::printf("  Worker threads: %u (all cores)\n", defaultCores);
+            else
+                std::printf("  Worker threads: %u (custom)\n", plan.jobs);
+            std::printf("  Texture cache:  %s\n",
+                        plan.skipTexCache ? "Skip (--no-texcache)"
+                                          : "Generate texcache/textures.cache (recommended)");
+            std::printf("\nPress Enter to start, 'j' for threads, 't' to toggle texture cache, or 'q' to quit: ");
         } else {
-            std::printf("  Worker threads: %u (custom)\n", outOptions->jobs);
+            std::string targetCacheFile = JoinPath(selectedOutputDir, TexCacheHost::CACHE_FILE);
+            bool existingCache = IsRegularFileNoThrow(targetCacheFile);
+            uint64_t existingSize = 0;
+            if (existingCache) {
+                std::error_code sizeEc;
+                existingSize = fs::file_size(targetCacheFile, sizeEc);
+                if (sizeEc)
+                    existingSize = 0;
+            }
+            std::printf("  Game folder:    %s\n", plan.inputPath.c_str());
+            std::printf("  Output file:    %s\n", targetCacheFile.c_str());
+            if (plan.jobs == 0)
+                std::printf("  Worker threads: %u (all cores)\n", defaultCores);
+            else
+                std::printf("  Worker threads: %u (custom)\n", plan.jobs);
+            std::printf("  Mode:           %s\n",
+                        plan.rebuild ? "Full rebuild (ignore existing cache)"
+                                     : "Incremental (reuse unchanged entries)");
+            if (existingCache) {
+                std::printf("  Existing cache: found (%s) - %s\n", FormatBytes(existingSize).c_str(),
+                            plan.rebuild ? "will be rebuilt from scratch"
+                                         : "matching entries will be reused");
+            } else {
+                std::printf("  Existing cache: none (fresh conversion)\n");
+            }
+            std::printf("\nPress Enter to start, type 'j' to change threads, 'r' to toggle rebuild, or 'q' to quit: ");
         }
-        std::printf("  Mode:           %s\n",
-                    outOptions->rebuild ? "Full rebuild (ignore existing cache)"
-                                        : "Incremental (reuse unchanged entries)");
-        if (existingCache) {
-            std::printf("  Existing cache: found (%s) - %s\n", FormatBytes(existingSize).c_str(),
-                        outOptions->rebuild ? "will be rebuilt from scratch"
-                                            : "matching entries will be reused");
-        } else {
-            std::printf("  Existing cache: none (fresh conversion)\n");
-        }
-        std::printf("\nPress Enter to start, type 'j' to change threads, 'r' to toggle rebuild, or 'q' to quit: ");
         std::fflush(stdout);
 
         std::string line;
@@ -1894,15 +2467,19 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
         std::string trimmed = TrimAscii(line);
 
         if (trimmed.empty()) {
-            outOptions->gameDirectory = selectedGameDir;
-            outOptions->outputDirectory = selectedOutputDir;
+            plan.outputDirectory = selectedOutputDir;
+            *outPlan = std::move(plan);
             std::printf("\n");
             return WizardStatus::Start;
         }
         if (EqualsNoCase(trimmed, "q") || EqualsNoCase(trimmed, "quit") || EqualsNoCase(trimmed, "exit"))
             return WizardStatus::Quit;
-        if (EqualsNoCase(trimmed, "r")) {
-            outOptions->rebuild = !outOptions->rebuild;
+        if (plan.mode == WizardMode::PcTexCache && EqualsNoCase(trimmed, "r")) {
+            plan.rebuild = !plan.rebuild;
+            continue;
+        }
+        if (plan.mode != WizardMode::PcTexCache && EqualsNoCase(trimmed, "t")) {
+            plan.skipTexCache = !plan.skipTexCache;
             continue;
         }
         if (EqualsNoCase(trimmed, "j")) {
@@ -1913,19 +2490,22 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, TexCacheHost::Options *
                 return WizardStatus::Quit;
             std::string jobsTrim = TrimAscii(jobsLine);
             if (jobsTrim.empty()) {
-                outOptions->jobs = 0;
+                plan.jobs = 0;
             } else {
                 unsigned parsed = 0;
                 std::string err;
                 if (ParseJobsArgument(jobsTrim.c_str(), &parsed, &err)) {
-                    outOptions->jobs = parsed;
+                    plan.jobs = parsed;
                 } else {
                     PrintError(console, err);
                 }
             }
             continue;
         }
-        std::printf("Unrecognized choice. Press Enter to start, 'j' for threads, 'r' for rebuild, or 'q' to quit.\n");
+        if (plan.mode == WizardMode::PcTexCache)
+            std::printf("Unrecognized choice. Press Enter to start, 'j' for threads, 'r' for rebuild, or 'q' to quit.\n");
+        else
+            std::printf("Unrecognized choice. Press Enter to start, 'j' for threads, 't' for texture cache, or 'q' to quit.\n");
     }
 }
 

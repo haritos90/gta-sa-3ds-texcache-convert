@@ -1807,7 +1807,7 @@ int Convert(const Options &options, Summary *summary)
     bool strippedFilename = false;
     std::string normalizedOutput = NormalizeOutputDirectory(options.outputDirectory, &strippedFilename);
     std::string output = normalizedOutput.empty() ? std::string() : ProspectivePath(normalizedOutput);
-    if (output.empty() || Inside(output, game)) {
+    if (output.empty() || (!options.allowOutputInsideGame && Inside(output, game))) {
         Logf(log, "texcache: output %s must be outside the game directory %s\n", options.outputDirectory.c_str(),
              game.c_str());
         return 1;
@@ -1871,7 +1871,7 @@ int Convert(const Options &options, Summary *summary)
             return 1;
         }
 
-    if (!MakeDirectories(output) || Inside(RealPath(output), game)) {
+    if (!MakeDirectories(output) || (!options.allowOutputInsideGame && Inside(RealPath(output), game))) {
         Logf(log, "texcache: cannot use output directory %s\n", output.c_str());
         return 1;
     }

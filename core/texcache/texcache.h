@@ -52,6 +52,9 @@ enum Status {
     ERR_VERSION,
     ERR_CHECKSUM,
     ERR_RANGE,
+    ERR_CANCELLED,
+    ERR_INCOMPLETE,
+    ERR_NO_SPACE,
 };
 
 const char *StatusText(int status);
@@ -270,10 +273,15 @@ enum Encoder {
 };
 const char *EncoderName(int encoder);
 
+// Asked between blocks of pixels, since one dictionary can take a minute:
+// - may wait before it returns; false cancels the conversion
+typedef bool (*ConvertProceed)();
+
 // PICA200 tiled ETC1 or ETC1A4, memory row order
+// - false: cancelled, the output is not complete
 uint32_t EncodedBytes(bool alpha, unsigned width, unsigned height);
-void EncodeEtc(const uint8_t *rgba, unsigned width, unsigned height, bool alpha, uint8_t *output,
-               int encoder = ENCODER_MEDIUM);
+bool EncodeEtc(const uint8_t *rgba, unsigned width, unsigned height, bool alpha, uint8_t *output,
+               int encoder = ENCODER_MEDIUM, ConvertProceed proceed = NULL);
 void DecodeEtc(const uint8_t *data, unsigned width, unsigned height, bool alpha, uint8_t *rgba);
 
 // Decoded texture mipmap chain prepared for ETC1 block encoding:
@@ -286,15 +294,21 @@ struct PreparedTexture {
     size_t levelOffsets[MAX_LEVELS];
 };
 int PrepareTexture(const SourceTexture &texture, PreparedTexture *prepared);
-void EncodePrepared(const PreparedTexture &prepared, uint8_t *payload, int encoder);
+bool EncodePrepared(const PreparedTexture &prepared, uint8_t *payload, int encoder, ConvertProceed proceed = NULL);
 void FreePrepared(PreparedTexture *prepared);
 
 // One native texture: header plus payload
-int ConvertTexture(const SourceTexture &texture, Buffer *output, ConvertStats *stats, int encoder = ENCODER_MEDIUM);
+int ConvertTexture(const SourceTexture &texture, Buffer *output, ConvertStats *stats, int encoder = ENCODER_MEDIUM,
+                   ConvertProceed proceed = NULL);
 
 // A whole TXD chunk stream into a native one
 int ConvertDictionary(const uint8_t *data, size_t bytes, Buffer *output, unsigned *textures, ConvertStats *stats,
-                      int encoder = ENCODER_MEDIUM);
+                      int encoder = ENCODER_MEDIUM, ConvertProceed proceed = NULL);
+
+// Chunks and texture heads of a native dictionary
+// - finds the blank rest that a stopped copy leaves
+// - pixels are not read
+int CheckDictionary(const uint8_t *data, size_t bytes);
 
 // Native texture header
 void WriteNativeHeader(const NativeHeader &header, uint8_t *output);
@@ -317,9 +331,15 @@ bool IsTxdName(const char *name);
 // Cheap identity check against a live directory entry
 bool SlotMatches(const PackSlot &slot, const char *name, uint32_t sector, uint32_t sectors);
 bool SlotUsable(const PackSlot &slot);
+// The whole entry lies inside a file of this size
+bool SlotInFile(const PackSlot &slot, uint64_t fileBytes);
 
 // First slot at a source sector, or -1
 int FindSlot(const PackSlot *slots, uint32_t count, uint32_t sector);
+// The slot of a live directory entry, or NULL
+const PackSlot *MatchSlot(const PackSlot *slots, uint32_t count, const char *name, uint32_t sector, uint32_t sectors);
+// Why the source is read instead of a slot's entry, or NULL
+const char *SlotProblem(const PackSlot *slot, uint64_t fileBytes);
 
 void NormalizePath(const char *path, char *output, size_t bytes);
 
@@ -329,7 +349,8 @@ bool IsExcludedSource(const char *normalizedPath);
 // Determine mipmap retention policy for cached IMG and loose textures.
 bool IsRadarTextureName(const char *name);
 bool LooseUsesMipmaps(const char *normalizedPath);
-unsigned CachedMipLevels(unsigned levels, unsigned sourceLevels, const char *name, bool fromImg, bool fromMipLoose);
+unsigned CachedMipLevels(unsigned levels, unsigned sourceLevels, const char *name, bool fromImg, bool fromMipLoose,
+                         bool storedAlpha);
 
 }  // namespace TexCache
 

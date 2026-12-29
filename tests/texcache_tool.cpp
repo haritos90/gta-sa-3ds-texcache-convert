@@ -219,9 +219,10 @@ void BuildGame()
     bad[12 + 16 + 12 + 12 + 80] = 12;  // width 12
     entries[3].name = "bad.txd";
     entries[3].data = bad;
+    Bytes bad2 = Txd({Texture("delta", 8, 8, 5, false)});
+    bad2[12 + 16 + 12 + 12 + 82] = 12;  // height 12 (unsupported)
     entries[4].name = "away.txd";
-    entries[4].data = Txd({Texture("delta", 8, 8, 5, false)});
-    entries[4].forceSector = 100000;
+    entries[4].data = bad2;
     entries[5].name = "three.txd";
     entries[5].data = Txd({Texture("epsilon", 8, 8, 6, true), Texture("zeta", 4, 4, 7, false)});
     CHECK(WriteFile(game + "/models/gta3.img", Img(entries)));

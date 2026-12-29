@@ -881,19 +881,28 @@ void TestMipPolicy()
     CHECK(!TexCache::LooseUsesMipmaps("models/txd/loadscs.txd"));
     CHECK(!TexCache::LooseUsesMipmaps("models/effectspc.txd"));
 
-    // IMG 3D textures keep cached mips; radar tiles stay single-level
-    CHECK(TexCache::CachedMipLevels(5, 1, "cj_brick", true, false) == 5);
-    CHECK(TexCache::CachedMipLevels(5, 1, "laradarmast", true, false) == 5);
-    CHECK(TexCache::CachedMipLevels(5, 1, "radar00", true, false) == 1);
-    CHECK(TexCache::CachedMipLevels(5, 1, "RADAR143", true, false) == 1);
-    CHECK(TexCache::CachedMipLevels(1, 1, "cj_brick", true, false) == 1);
+    // IMG 3D textures keep cached mips; alpha cutouts and radar tiles stay single-level unless authored.
+    CHECK(TexCache::CachedMipLevels(5, 1, "cj_brick", true, false, false) == 5);
+    CHECK(TexCache::CachedMipLevels(5, 1, "laradarmast", true, false, false) == 5);
+    CHECK(TexCache::CachedMipLevels(1, 1, "cj_brick", true, false, false) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 1, "mp_carter_cage", true, false, true) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 1, "fire_esc_fence", true, false, true) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 1, "Gen_Meshfencing", true, false, true) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 5, "authored_alpha", true, false, true) == 5);
+    CHECK(TexCache::CachedMipLevels(5, 1, "radar00", true, false, false) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 1, "radar00", true, false, true) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 1, "RADAR143", true, false, false) == 1);
+    CHECK(TexCache::CachedMipLevels(5, 5, "RADAR143", true, false, true) == 1);
 
-    // Loose grass keeps cached mips; loose UI stays single-level
-    CHECK(TexCache::CachedMipLevels(4, 1, "txgrass1_3", false, true) == 4);
-    CHECK(TexCache::CachedMipLevels(7, 1, "font2", false, false) == 1);
-    CHECK(TexCache::CachedMipLevels(4, 1, "radardisc", false, false) == 1);
-    CHECK(TexCache::CachedMipLevels(7, 1, "back2", false, false) == 1);
-    CHECK(TexCache::CachedMipLevels(4, 4, "authored", false, false) == 4);
+    // Loose grass keeps cached mips with alpha; loose UI requires authored mip levels.
+    CHECK(TexCache::CachedMipLevels(4, 1, "txgrass1_3", false, true, false) == 4);
+    CHECK(TexCache::CachedMipLevels(4, 1, "txgrass1_3", false, true, true) == 4);
+    CHECK(TexCache::CachedMipLevels(7, 1, "font2", false, false, false) == 1);
+    CHECK(TexCache::CachedMipLevels(7, 1, "font2", false, false, true) == 1);
+    CHECK(TexCache::CachedMipLevels(4, 1, "radardisc", false, false, true) == 1);
+    CHECK(TexCache::CachedMipLevels(7, 1, "back2", false, false, false) == 1);
+    CHECK(TexCache::CachedMipLevels(4, 4, "authored", false, false, false) == 4);
+    CHECK(TexCache::CachedMipLevels(4, 4, "authored", false, false, true) == 4);
 }
 
 }  // namespace
