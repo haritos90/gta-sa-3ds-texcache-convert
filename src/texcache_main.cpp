@@ -2,6 +2,7 @@
 #include "ps2/ps2_pipeline.h"
 #include "texcache_host.h"
 #include "texcache_ui.h"
+#include "utf8_path.h"
 
 #include "texcache.h"
 
@@ -9,10 +10,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -28,7 +41,7 @@ bool IsRegularFile(const std::string &path)
     if (path.empty())
         return false;
     std::error_code ec;
-    return fs::is_regular_file(fs::path(path), ec) && !ec;
+    return fs::is_regular_file(PathUtil::PathFromUtf8(path), ec) && !ec;
 }
 
 bool IsDirectory(const std::string &path)
@@ -36,7 +49,39 @@ bool IsDirectory(const std::string &path)
     if (path.empty())
         return false;
     std::error_code ec;
-    return fs::is_directory(fs::path(path), ec) && !ec;
+    return fs::is_directory(PathUtil::PathFromUtf8(path), ec) && !ec;
+}
+
+std::vector<std::string> CollectUtf8Args(int argc, char **argv)
+{
+    std::vector<std::string> out;
+#ifdef _WIN32
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        out.reserve(static_cast<size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) {
+            std::string utf8;
+            if (wargv[i] && PathUtil::WideToUtf8(wargv[i], std::wcslen(wargv[i]), &utf8)) {
+                out.push_back(std::move(utf8));
+            } else if (i < argc && argv && argv[i]) {
+                out.emplace_back(argv[i]);
+            } else {
+                out.emplace_back();
+            }
+        }
+        LocalFree(wargv);
+        return out;
+    }
+    if (wargv)
+        LocalFree(wargv);
+#endif
+    if (argc > 0 && argv) {
+        out.reserve(static_cast<size_t>(argc));
+        for (int i = 0; i < argc; ++i)
+            out.emplace_back(argv[i] ? argv[i] : "");
+    }
+    return out;
 }
 
 bool IsUndowngradedPcEdition(PcDowngrade::Edition ed)
@@ -194,9 +239,9 @@ int RunConversion(TexCacheUi::ConsoleGuard &console, TexCacheHost::Options optio
     int rc = TexCacheHost::Convert(options, &summary);
     progress.Finish();
 
-    if (summary.cancelled || console.IsCancelled()) {
+    if (summary.cancelled || rc == 130 || console.IsCancelled()) {
         TexCacheUi::PrintWarning(console, "Conversion cancelled. No partial textures.cache was saved.");
-        return rc != 0 ? rc : 130;
+        return 130;
     }
     if (rc == 0) {
         TexCacheUi::PrintCompletionSummary(console, summary, options.outputDirectory);
@@ -294,8 +339,13 @@ int RunPcPrepareSd(TexCacheUi::ConsoleGuard &console, const std::string &gamePat
         }
         PcDowngrade::PatchSourceOptions pOpts;
         pOpts.path = patchesPath;
+        pOpts.cancel = &console.CancelFlag();
         provider = PcDowngrade::OpenPatchProvider(pOpts, &err);
         if (!provider) {
+            if (console.IsCancelled()) {
+                TexCacheUi::PrintWarning(console, "PC preparation cancelled.");
+                return 130;
+            }
             TexCacheUi::PrintError(console, err);
             return 1;
         }
@@ -377,7 +427,7 @@ int RunPcPrepareSd(TexCacheUi::ConsoleGuard &console, const std::string &gamePat
         TexCacheUi::ProgressPrinter tcProgress(console, showProgress);
         TexCacheHost::Options tcOpts;
         tcOpts.gameDirectory = outputDir;
-        tcOpts.outputDirectory = (fs::path(outputDir) / "texcache").string();
+        tcOpts.outputDirectory = PathUtil::SafePathString(PathUtil::PathFromUtf8(outputDir) / "texcache");
         tcOpts.jobs = jobs;
         tcOpts.encoder = encoder;
         tcOpts.rebuild = true;
@@ -433,8 +483,10 @@ int ExecuteWizardPlan(TexCacheUi::ConsoleGuard &console, const TexCacheUi::Wizar
 int main(int argc, char **argv)
 {
     TexCacheUi::ConsoleGuard console;
+    const std::vector<std::string> args = CollectUtf8Args(argc, argv);
+    const size_t argCount = args.size();
 
-    if (argc == 1) {
+    if (argCount <= 1) {
         if (!console.IsInteractive()) {
             PrintBriefUsage(stderr);
             return 2;
@@ -477,14 +529,14 @@ int main(int argc, char **argv)
         return 2;
     };
 
-    for (int i = 1; i < argc; i++) {
-        const char *arg = argv[i];
+    for (size_t i = 1; i < argCount; i++) {
+        const char *arg = args[i].c_str();
         if (!optionsEnded && std::strcmp(arg, "--") == 0) {
             optionsEnded = true;
             continue;
         }
         if (optionsEnded || arg[0] != '-' || arg[1] == '\0') {
-            positional.push_back(arg);
+            positional.push_back(args[i]);
             continue;
         }
 
@@ -534,9 +586,12 @@ int main(int argc, char **argv)
             continue;
         }
         if (std::strcmp(arg, "--patches") == 0) {
-            if (i + 1 >= argc)
+            if (i + 1 >= argCount)
                 return failUsage("--patches requires a path to JPD_WithPatches.zip or an extracted patches folder");
-            patchesPath = argv[++i];
+            const std::string &val = args[++i];
+            if (val.empty())
+                return failUsage("--patches requires a non-empty path");
+            patchesPath = val;
             patchesExplicit = true;
             continue;
         }
@@ -553,10 +608,10 @@ int main(int argc, char **argv)
             continue;
         }
         if (std::strcmp(arg, "-j") == 0 || std::strcmp(arg, "--jobs") == 0) {
-            if (i + 1 >= argc)
+            if (i + 1 >= argCount)
                 return failUsage(std::string(arg) + " requires a worker thread count (1-256)");
             std::string err;
-            if (!TexCacheUi::ParseJobsArgument(argv[++i], &options.jobs, &err))
+            if (!TexCacheUi::ParseJobsArgument(args[++i].c_str(), &options.jobs, &err))
                 return failUsage(err);
             jobsExplicit = true;
             continue;
@@ -569,10 +624,10 @@ int main(int argc, char **argv)
             continue;
         }
         if (std::strcmp(arg, "--encoder") == 0) {
-            if (i + 1 >= argc)
+            if (i + 1 >= argCount)
                 return failUsage("--encoder requires a setting name (medium, low, fast-worst, fast-none, fast-all)");
             std::string err;
-            if (!ParseEncoderSetting(argv[++i], &options.encoder, &err))
+            if (!ParseEncoderSetting(args[++i].c_str(), &options.encoder, &err))
                 return failUsage(err);
             encoderExplicit = true;
             continue;
@@ -585,9 +640,12 @@ int main(int argc, char **argv)
             continue;
         }
         if (std::strcmp(arg, "--only") == 0) {
-            if (i + 1 >= argc)
+            if (i + 1 >= argCount)
                 return failUsage("--only requires a source path (e.g. models/gta3.img)");
-            options.only.push_back(argv[++i]);
+            const std::string &val = args[++i];
+            if (val.empty())
+                return failUsage("--only requires a non-empty source path (e.g. models/gta3.img)");
+            options.only.push_back(val);
             onlyExplicit = true;
             continue;
         }
@@ -604,7 +662,7 @@ int main(int argc, char **argv)
 
     if (mode == CommandMode::Dump) {
         if (interactive || jobsExplicit || rebuildExplicit || encoderExplicit || onlyExplicit || noTexCache ||
-            patchesExplicit || prepareSd)
+            patchesExplicit || prepareSd || options.verbose || noProgress)
             return failUsage("--dump cannot be combined with conversion options");
         if (positional.size() != 5)
             return failUsage("--dump requires 5 arguments: GAME_DIR CACHE_DIR SECTION ENTRY PNG_DIR");
@@ -613,7 +671,7 @@ int main(int argc, char **argv)
 
     if (mode == CommandMode::Plan) {
         if (interactive || jobsExplicit || rebuildExplicit || encoderExplicit || onlyExplicit || noTexCache ||
-            patchesExplicit || prepareSd)
+            patchesExplicit || prepareSd || options.verbose || noProgress)
             return failUsage("--plan cannot be combined with conversion options");
         if (positional.size() != 2)
             return failUsage("--plan requires 2 arguments: GAME_DIR CACHE_DIR");
@@ -622,7 +680,7 @@ int main(int argc, char **argv)
 
     if (mode == CommandMode::Verify) {
         if (interactive || rebuildExplicit || encoderExplicit || onlyExplicit || noTexCache || patchesExplicit ||
-            prepareSd)
+            prepareSd || options.verbose)
             return failUsage("--verify only supports --jobs/-j and --no-progress");
         if (positional.size() != 2)
             return failUsage("--verify requires 2 arguments: GAME_DIR CACHE_FILE");
@@ -634,9 +692,9 @@ int main(int argc, char **argv)
         int rc = TexCacheHost::Verify(positional[0], positional[1], options.jobs, stdout, cb,
                                       &console.CancelFlag());
         progress.Finish();
-        if (console.IsCancelled()) {
+        if (rc == 130 || console.IsCancelled()) {
             TexCacheUi::PrintWarning(console, "Verification cancelled.");
-            return rc != 0 ? rc : 130;
+            return 130;
         }
         return rc;
     }
@@ -644,6 +702,8 @@ int main(int argc, char **argv)
     if (interactive) {
         if (!positional.empty())
             return failUsage("--interactive cannot be combined with folder or ISO path arguments");
+        if (onlyExplicit || prepareSd)
+            return failUsage("--only and --prepare-sd cannot be combined with --interactive");
         TexCacheUi::WizardPlan plan;
         plan.jobs = options.jobs;
         plan.encoder = options.encoder;
@@ -715,7 +775,14 @@ int main(int argc, char **argv)
         std::string edErr;
         if (!PcDowngrade::DetectEdition(inputPath, &edRes, &edErr, (int)options.jobs, nullptr,
                                         &console.CancelFlag())) {
-            edRes.edition = PcDowngrade::EditionUnknown;
+            if (console.IsCancelled()) {
+                TexCacheUi::PrintWarning(console, "Operation cancelled.");
+                console.PauseIfStandalone("Press Enter to close...");
+                return 130;
+            }
+            TexCacheUi::PrintError(console, edErr.empty() ? "failed to detect PC edition" : edErr);
+            console.PauseIfStandalone("Press Enter to close...");
+            return 1;
         }
         if (console.IsCancelled()) {
             TexCacheUi::PrintWarning(console, "Operation cancelled.");
@@ -780,7 +847,14 @@ int main(int argc, char **argv)
             std::string edErr;
             if (!PcDowngrade::DetectEdition(inputPath, &edRes, &edErr, (int)options.jobs, nullptr,
                                             &console.CancelFlag())) {
-                edRes.edition = PcDowngrade::EditionUnknown;
+                if (console.IsCancelled()) {
+                    TexCacheUi::PrintWarning(console, "Operation cancelled.");
+                    console.PauseIfStandalone("Press Enter to close...");
+                    return 130;
+                }
+                TexCacheUi::PrintError(console, edErr.empty() ? "failed to detect PC edition" : edErr);
+                console.PauseIfStandalone("Press Enter to close...");
+                return 1;
             }
             if (console.IsCancelled()) {
                 TexCacheUi::PrintWarning(console, "Operation cancelled.");
@@ -791,6 +865,12 @@ int main(int argc, char **argv)
             if (prepareSd || IsUndowngradedPcEdition(edRes.edition)) {
                 if (onlyExplicit || rebuildExplicit)
                     return failUsage("--only and --rebuild apply only to plain PC 1.0 texture cache builds");
+                bool strippedCacheFile = false;
+                TexCacheHost::NormalizeOutputDirectory(positional[1], &strippedCacheFile);
+                if (strippedCacheFile) {
+                    return failUsage(
+                        "output path for PC 3DS folder preparation must be a directory, not a textures.cache file path");
+                }
                 if (edRes.edition == PcDowngrade::EditionUnknown) {
                     TexCacheUi::PrintError(console, "cannot prepare 3DS folder: unrecognized PC edition (" +
                                                         edRes.detail + ")");

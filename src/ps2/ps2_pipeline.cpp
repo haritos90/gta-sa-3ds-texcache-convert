@@ -7,9 +7,9 @@
 #include "ps2/ps2_pipeline.h"
 
 #include "ps2/ps2_textures.h"
+#include "utf8_path.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -55,15 +55,22 @@ std::string ToLowerAscii(std::string text)
     return text;
 }
 
+char ToLowerAsciiChar(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return static_cast<char>(c - 'A' + 'a');
+    return static_cast<char>(c);
+}
+
 bool HasIsoExtension(const std::string &path)
 {
     if (path.size() < 4)
         return false;
     const size_t n = path.size();
     return path[n - 4] == '.' &&
-           std::tolower(static_cast<unsigned char>(path[n - 3])) == 'i' &&
-           std::tolower(static_cast<unsigned char>(path[n - 2])) == 's' &&
-           std::tolower(static_cast<unsigned char>(path[n - 1])) == 'o';
+           ToLowerAsciiChar(static_cast<unsigned char>(path[n - 3])) == 'i' &&
+           ToLowerAsciiChar(static_cast<unsigned char>(path[n - 2])) == 's' &&
+           ToLowerAsciiChar(static_cast<unsigned char>(path[n - 1])) == 'o';
 }
 
 bool HasIso9660Header(const std::string &path)
@@ -87,7 +94,8 @@ bool EnsureParentDirectory(const fs::path &filePath, std::string *error)
     std::error_code ec;
     fs::create_directories(parent, ec);
     if (ec) {
-        SetError(error, "failed to create directory " + parent.string() + ": " + ec.message());
+        SetError(error, "failed to create directory " + PathUtil::SafePathString(parent) + ": " +
+                            ec.message());
         return false;
     }
     return true;
@@ -96,24 +104,29 @@ bool EnsureParentDirectory(const fs::path &filePath, std::string *error)
 bool WriteWholeOutputFile(const fs::path &destPath, const uint8_t *data, size_t size,
                           std::string *error)
 {
+    const std::string destUtf8 = PathUtil::SafePathString(destPath);
     if (size > FAT32_MAX_FILE_BYTES) {
-        SetError(error, destPath.string() + " exceeds the 4 GiB FAT32 file limit");
+        SetError(error, destUtf8 + " exceeds the 4 GiB FAT32 file limit");
         return false;
     }
     if (!EnsureParentDirectory(destPath, error))
         return false;
-    FILE *file = OpenFileWrite(destPath.string());
+    FILE *file = OpenFileWrite(destUtf8);
     if (!file) {
-        SetError(error, "cannot open output file " + destPath.string());
+        SetError(error, "cannot open output file " + destUtf8);
         return false;
     }
     if (size > 0 && !WriteExact(file, data, size)) {
         std::fclose(file);
-        SetError(error, "failed writing output file " + destPath.string());
+        std::error_code rmEc;
+        fs::remove(destPath, rmEc);
+        SetError(error, "failed writing output file " + destUtf8);
         return false;
     }
     if (std::fclose(file) != 0) {
-        SetError(error, "failed closing output file " + destPath.string());
+        std::error_code rmEc;
+        fs::remove(destPath, rmEc);
+        SetError(error, "failed closing output file " + destUtf8);
         return false;
     }
     return true;
@@ -123,15 +136,16 @@ bool StreamCopyDiscFile(const DiscImage &disc, const FileEntry &entry, const fs:
                         const std::atomic<bool> *cancel, std::vector<uint8_t> *buffer,
                         std::string *error)
 {
+    const std::string destUtf8 = PathUtil::SafePathString(destPath);
     if (entry.size > FAT32_MAX_FILE_BYTES) {
         SetError(error, entry.path + " exceeds the 4 GiB FAT32 file limit");
         return false;
     }
     if (!EnsureParentDirectory(destPath, error))
         return false;
-    FILE *out = OpenFileWrite(destPath.string());
+    FILE *out = OpenFileWrite(destUtf8);
     if (!out) {
-        SetError(error, "cannot open output file " + destPath.string());
+        SetError(error, "cannot open output file " + destUtf8);
         return false;
     }
 
@@ -158,13 +172,15 @@ bool StreamCopyDiscFile(const DiscImage &disc, const FileEntry &entry, const fs:
             std::fclose(out);
             std::error_code rmEc;
             fs::remove(destPath, rmEc);
-            SetError(error, "failed writing output file " + destPath.string());
+            SetError(error, "failed writing output file " + destUtf8);
             return false;
         }
         offset += chunk;
     }
     if (std::fclose(out) != 0) {
-        SetError(error, "failed closing output file " + destPath.string());
+        std::error_code rmEc;
+        fs::remove(destPath, rmEc);
+        SetError(error, "failed closing output file " + destUtf8);
         return false;
     }
     return true;
@@ -184,7 +200,12 @@ public:
     {
         Close();
 #ifndef _WIN32
-        fd_ = ::open(disc_.Path().c_str(), O_RDONLY);
+        int openFlags = O_RDONLY;
+#ifdef O_CLOEXEC
+        openFlags |= O_CLOEXEC;
+#endif
+        errno = 0;
+        fd_ = ::open(disc_.Path().c_str(), openFlags);
         if (fd_ < 0) {
             const int err = errno;
             SetError(error, "cannot open disc image " + disc_.Path() + ": " +
@@ -200,11 +221,13 @@ public:
         std::lock_guard<std::mutex> lock(poolMutex_);
         handlePool_.push_back(probe);
 #endif
+        opened_ = true;
         return true;
     }
 
     void Close()
     {
+        opened_ = false;
 #ifndef _WIN32
         if (fd_ >= 0) {
             ::close(fd_);
@@ -239,17 +262,39 @@ public:
             SetError(error, "output buffer is null");
             return false;
         }
-        FileEntry entry;
-        if (!disc_.Span(path, &entry, error))
+        if (!opened_) {
+            out->clear();
+            SetError(error, "disc reader is not open");
             return false;
+        }
+        FileEntry entry;
+        if (!disc_.Span(path, &entry, error)) {
+            out->clear();
+            return false;
+        }
+        if (entry.offset > disc_.FileSize() || entry.size > disc_.FileSize() - entry.offset) {
+            out->clear();
+            SetError(error, "image is truncated: " + entry.path + " (offset " +
+                                std::to_string(entry.offset) + ", size " +
+                                std::to_string(entry.size) + ") exceeds image size " +
+                                std::to_string(disc_.FileSize()) + " bytes");
+            return false;
+        }
         if (entry.size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            out->clear();
             SetError(error, "file size exceeds addressable memory for " + entry.path);
             return false;
         }
-        out->resize(static_cast<size_t>(entry.size));
-        if (entry.size == 0)
+        if (entry.size == 0) {
+            out->clear();
             return true;
-        return ReadEntryRange(entry, 0, static_cast<size_t>(entry.size), out->data(), error);
+        }
+        out->resize(static_cast<size_t>(entry.size));
+        if (!ReadEntryRange(entry, 0, static_cast<size_t>(entry.size), out->data(), error)) {
+            out->clear();
+            return false;
+        }
+        return true;
     }
 
     bool ReadRange(const std::string &path, uint64_t offset, size_t length, uint8_t *dst,
@@ -267,18 +312,27 @@ private:
     bool ReadEntryRange(const FileEntry &entry, uint64_t offset, size_t length, uint8_t *dst,
                         std::string *error) const
     {
+        if (!opened_) {
+            SetError(error, "disc reader is not open");
+            return false;
+        }
         if (offset > entry.size || static_cast<uint64_t>(length) > entry.size - offset) {
             SetError(error, "read range out of bounds for " + entry.path);
             return false;
         }
         if (entry.offset > disc_.FileSize() || entry.size > disc_.FileSize() - entry.offset) {
-            SetError(error, "image is truncated: " + entry.path + " requires " +
-                                std::to_string(entry.offset + entry.size) + " bytes, image is " +
+            SetError(error, "image is truncated: " + entry.path + " (offset " +
+                                std::to_string(entry.offset) + ", size " +
+                                std::to_string(entry.size) + ") exceeds image size " +
                                 std::to_string(disc_.FileSize()) + " bytes");
             return false;
         }
         if (length == 0)
             return true;
+        if (!dst) {
+            SetError(error, "output buffer is null");
+            return false;
+        }
         return ReadRaw(entry.offset + offset, length, dst, entry.path, error);
     }
 
@@ -290,6 +344,7 @@ private:
         size_t done = 0;
         while (done < length) {
             const size_t chunk = std::min<size_t>(length - done, 64u << 20);
+            errno = 0;
             const ssize_t got =
                 ::pread(fd_, dst + done, chunk, static_cast<off_t>(absOffset + done));
             if (got < 0) {
@@ -312,11 +367,13 @@ private:
         if (!handle)
             return false;
         const bool ok = SeekFile64(handle, absOffset, SEEK_SET) && ReadExact(handle, dst, length);
-        ReleaseHandle(handle);
         if (!ok) {
+            std::clearerr(handle);
+            std::fclose(handle);
             SetError(error, "image is truncated while reading " + label);
             return false;
         }
+        ReleaseHandle(handle);
         return true;
 #endif
     }
@@ -346,6 +403,7 @@ private:
 #endif
 
     const DiscImage &disc_;
+    bool opened_ = false;
 #ifndef _WIN32
     int fd_ = -1;
 #else
@@ -384,7 +442,7 @@ bool IsIsoInputPath(const std::string &path)
     if (path.empty())
         return false;
     std::error_code ec;
-    const fs::file_status st = fs::status(fs::path(path), ec);
+    const fs::file_status st = fs::status(PathUtil::PathFromUtf8(path), ec);
     if (ec || !fs::exists(st) || !fs::is_regular_file(st))
         return false;
     if (HasIsoExtension(path))
@@ -464,7 +522,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
     }
 
     // 2. Refuse existing non-empty or non-directory output targets to avoid overwriting data.
-    const fs::path outRoot(opts.outputDirectory);
+    const fs::path outRoot = PathUtil::PathFromUtf8(opts.outputDirectory);
     std::error_code outEc;
     const fs::file_status outStatus = fs::status(outRoot, outEc);
     if (!outEc && fs::exists(outStatus)) {
@@ -515,7 +573,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
         FileEntry entry;
         if (!disc.Span(item.discPath, &entry, error))
             return finishWith(false);
-        const fs::path destPath = outRoot / fs::path(item.outputPath);
+        const fs::path destPath = outRoot / PathUtil::PathFromUtf8(item.outputPath);
         if (!StreamCopyDiscFile(disc, entry, destPath, opts.cancel, &copyBuffer, error)) {
             if (IsCancelled(opts.cancel))
                 localSummary.cancelled = true;
@@ -557,7 +615,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
         if (!disc.Span(spec.relPath, &archiveSpan, error))
             return finishWith(false);
 
-        const fs::path targetPath = outRoot / fs::path(spec.relPath);
+        const fs::path targetPath = outRoot / PathUtil::PathFromUtf8(spec.relPath);
         ArchiveConversionOptions archiveOpts;
         archiveOpts.clothes = spec.clothes;
         archiveOpts.jobs = opts.jobs;
@@ -572,8 +630,8 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
         }
 
         ArchiveConversionResult archiveRes;
-        if (!ConvertArchive(opts.isoPath, archiveSpan.offset, targetPath.string(), archiveOpts,
-                            &archiveRes, error)) {
+        if (!ConvertArchive(opts.isoPath, archiveSpan.offset, PathUtil::SafePathString(targetPath),
+                            archiveOpts, &archiveRes, error)) {
             if (archiveRes.cancelled || IsCancelled(opts.cancel)) {
                 localSummary.cancelled = true;
                 SetError(error, "cancelled");
@@ -654,7 +712,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
             SetError(err, "cancelled");
             return false;
         }
-        if (!WriteWholeOutputFile(outRoot / fs::path(relOut), data, size, err))
+        if (!WriteWholeOutputFile(outRoot / PathUtil::PathFromUtf8(relOut), data, size, err))
             return false;
         totalBytesWritten += size;
         looseDone++;
@@ -710,7 +768,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
             SetError(err, "cancelled");
             return false;
         }
-        if (!WriteWholeOutputFile(outRoot / fs::path(relOut), data, size, err))
+        if (!WriteWholeOutputFile(outRoot / PathUtil::PathFromUtf8(relOut), data, size, err))
             return false;
         totalBytesWritten += size;
         textDone++;
@@ -786,7 +844,8 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
     localSummary.auditRequiredTotal = static_cast<uint32_t>(requiredFiles.size());
     for (const RequiredFileAuditRow &row : localSummary.auditRows) {
         std::error_code fileEc;
-        const bool present = fs::is_regular_file(outRoot / fs::path(row.path), fileEc) && !fileEc;
+        const bool present =
+            fs::is_regular_file(outRoot / PathUtil::PathFromUtf8(row.path), fileEc) && !fileEc;
         if (present) {
             localSummary.auditPresent++;
         } else if (row.status == "absent_language") {
@@ -809,7 +868,7 @@ bool ConvertIsoToFolder(const PipelineOptions &opts, PipelineSummary *summary, s
 
         TexCacheHost::Options tcOpts;
         tcOpts.gameDirectory = opts.outputDirectory;
-        tcOpts.outputDirectory = (outRoot / "texcache").string();
+        tcOpts.outputDirectory = PathUtil::SafePathString(outRoot / "texcache");
         tcOpts.jobs = opts.jobs;
         tcOpts.encoder = opts.encoder;
         tcOpts.rebuild = true;

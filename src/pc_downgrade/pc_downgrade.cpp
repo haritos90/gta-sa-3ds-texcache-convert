@@ -6,22 +6,32 @@
 
 #include "pc_downgrade.h"
 
+#include "utf8_path.h"
 #include "zip_reader.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace PcDowngrade {
 
@@ -30,6 +40,9 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr size_t COPY_BUFFER_SIZE = 256u * 1024u;
+constexpr size_t MAX_EXE_ARCHIVE_BYTES = 64u * 1024u * 1024u;
+constexpr uint64_t MIN_PATCH_OUTPUT_CAP = 512ULL * 1024u * 1024u;
+constexpr uint64_t MAX_PATCH_OUTPUT_CAP = 2ULL * 1024u * 1024u * 1024u;
 constexpr char CACHE_APP_DIR_NAME[] = "gta-sa-multiplatform-downgrader";
 
 const char *const LAYOUT_PREFIXES[] = {
@@ -47,32 +60,27 @@ void SetError(std::string *error, const std::string &message)
 
 bool PathToStringNoThrow(const fs::path &p, std::string *out)
 {
-    try {
-        *out = p.string();
-        return true;
-    } catch (...) {
-        out->clear();
-        return false;
-    }
+    return PathUtil::PathToUtf8NoThrow(p, out);
 }
 
 bool PathToGenericStringNoThrow(const fs::path &p, std::string *out)
 {
-    try {
-        *out = p.generic_string();
-        return true;
-    } catch (...) {
-        out->clear();
-        return false;
-    }
+    return PathUtil::PathToGenericUtf8NoThrow(p, out);
 }
 
 std::string SafePathString(const fs::path &p)
 {
-    std::string out;
-    if (PathToStringNoThrow(p, &out))
-        return out;
-    return "<unconvertible path>";
+    return PathUtil::SafePathString(p);
+}
+
+bool IsAsciiSpace(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+bool IsAsciiAlpha(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
 std::string BytesToHex(const uint8_t *bytes, size_t count)
@@ -133,10 +141,10 @@ bool HasSuffixIgnoreCase(const std::string &text, const char *suffix)
 std::string TrimWhitespace(const std::string &s)
 {
     size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start])))
+    while (start < s.size() && IsAsciiSpace(static_cast<unsigned char>(s[start])))
         start++;
     size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1u])))
+    while (end > start && IsAsciiSpace(static_cast<unsigned char>(s[end - 1u])))
         end--;
     return s.substr(start, end - start);
 }
@@ -209,30 +217,61 @@ std::string PosixBaseName(const std::string &path)
     return slash == std::string::npos ? s : s.substr(slash + 1u);
 }
 
+bool HasDotDotSegment(const std::string &slashPath)
+{
+    size_t pos = 0;
+    while (pos < slashPath.size()) {
+        size_t next = slashPath.find('/', pos);
+        if (next == std::string::npos)
+            next = slashPath.size();
+        if (next - pos == 2u && slashPath[pos] == '.' && slashPath[pos + 1u] == '.')
+            return true;
+        pos = next + 1u;
+    }
+    return false;
+}
+
 std::string NormalizeEntryName(const std::string &name)
 {
+    if (name.find('\0') != std::string::npos)
+        return "";
     std::string s = name;
     for (char &ch : s) {
         if (ch == '\\')
             ch = '/';
     }
+    if (s.size() >= 2u && IsAsciiAlpha(static_cast<unsigned char>(s[0])) && s[1] == ':')
+        return "";
     size_t start = 0;
     while (start < s.size() && s[start] == '/')
         start++;
     if (start >= s.size())
         return "";
-    std::string cleaned = CleanPosixPath(s.substr(start));
-    if (cleaned.empty() || cleaned == ".")
+    const std::string trimmed = s.substr(start);
+    if ((trimmed.size() >= 2u && IsAsciiAlpha(static_cast<unsigned char>(trimmed[0])) && trimmed[1] == ':') ||
+        HasDotDotSegment(trimmed)) {
+        return "";
+    }
+    std::string cleaned = CleanPosixPath(trimmed);
+    if (cleaned.empty() || cleaned == "." || cleaned == ".." || cleaned.rfind("../", 0) == 0)
         return "";
     return AsciiLower(cleaned);
 }
 
 bool NormalizePatchQueryPath(const std::string &relPath, std::string *out, std::string *error)
 {
+    if (relPath.find('\0') != std::string::npos) {
+        SetError(error, "patches: invalid patch path \"" + relPath + "\"");
+        return false;
+    }
     std::string s = TrimWhitespace(relPath);
     for (char &ch : s) {
         if (ch == '\\')
             ch = '/';
+    }
+    if (s.size() >= 2u && IsAsciiAlpha(static_cast<unsigned char>(s[0])) && s[1] == ':') {
+        SetError(error, "patches: invalid patch path \"" + relPath + "\"");
+        return false;
     }
     size_t start = 0;
     while (start < s.size() && s[start] == '/')
@@ -241,7 +280,13 @@ bool NormalizePatchQueryPath(const std::string &relPath, std::string *out, std::
         SetError(error, "patches: empty patch path");
         return false;
     }
-    std::string cleaned = CleanPosixPath(s.substr(start));
+    const std::string trimmed = s.substr(start);
+    if ((trimmed.size() >= 2u && IsAsciiAlpha(static_cast<unsigned char>(trimmed[0])) && trimmed[1] == ':') ||
+        HasDotDotSegment(trimmed)) {
+        SetError(error, "patches: invalid patch path \"" + relPath + "\"");
+        return false;
+    }
+    std::string cleaned = CleanPosixPath(trimmed);
     if (cleaned.empty() || cleaned == "." || cleaned == ".." || cleaned.rfind("../", 0) == 0) {
         SetError(error, "patches: invalid patch path \"" + relPath + "\"");
         return false;
@@ -275,7 +320,7 @@ bool HashFileInternal(const std::string &path, bool computeSha256, std::string *
                       std::string *sha256Out, std::string *error, const std::atomic<bool> *cancelA,
                       const std::atomic<bool> *cancelB)
 {
-    FILE *file = std::fopen(path.c_str(), "rb");
+    FILE *file = PathUtil::OpenFileUtf8(path, "rb");
     if (!file) {
         const int err = errno;
         SetError(error, "open \"" + path + "\": " + std::generic_category().message(err));
@@ -292,6 +337,7 @@ bool HashFileInternal(const std::string &path, bool computeSha256, std::string *
             SetError(error, "operation cancelled");
             return false;
         }
+        errno = 0;
         size_t got = std::fread(buf.data(), 1, buf.size(), file);
         if (got > 0) {
             md5.Update(buf.data(), got);
@@ -330,10 +376,12 @@ bool ResolveExistingPrefix(const fs::path &absPath, fs::path *resolvedOut, std::
             *resolvedOut = std::move(resolved);
             return true;
         }
-        std::error_code existEc;
-        bool exists = fs::exists(cur, existEc);
-        if (existEc || exists) {
-            SetError(error, "resolve symlinks for \"" + absPath.string() + "\": " + ec.message());
+        std::error_code symEc;
+        fs::file_status symStatus = fs::symlink_status(cur, symEc);
+        if (symStatus.type() != fs::file_type::not_found ||
+            (symEc && symEc != std::errc::no_such_file_or_directory)) {
+            SetError(error, "resolve symlinks for \"" + SafePathString(absPath) + "\": " +
+                                (ec ? ec.message() : std::string("dangling or inaccessible symlink")));
             return false;
         }
         fs::path parent = cur.parent_path();
@@ -356,7 +404,7 @@ bool ResolveCaseInsensitive(const fs::path &root, const std::string &relPath, fs
     if (clean.empty() || clean == ".")
         return true;
 
-    fs::path direct = root / fs::path(clean);
+    fs::path direct = root / PathUtil::PathFromUtf8(clean);
     std::error_code ec;
     fs::file_status directStatus = fs::status(direct, ec);
     if (!ec && fs::exists(directStatus)) {
@@ -382,7 +430,7 @@ bool ResolveCaseInsensitive(const fs::path &root, const std::string &relPath, fs
             std::error_code existEc;
             if (!fs::exists(cur, existEc))
                 return true;
-            SetError(error, "read directory \"" + cur.string() + "\": " + dirEc.message());
+            SetError(error, "read directory \"" + SafePathString(cur) + "\": " + dirEc.message());
             return false;
         }
 
@@ -400,7 +448,7 @@ bool ResolveCaseInsensitive(const fs::path &root, const std::string &relPath, fs
         }
         if (matched.empty())
             return true;
-        cur /= fs::path(matched);
+        cur /= PathUtil::PathFromUtf8(matched);
     }
 
     std::error_code finalEc;
@@ -409,7 +457,7 @@ bool ResolveCaseInsensitive(const fs::path &root, const std::string &relPath, fs
         std::error_code existEc;
         if (!fs::exists(cur, existEc))
             return true;
-        SetError(error, "stat \"" + cur.string() + "\": " + finalEc.message());
+        SetError(error, "stat \"" + SafePathString(cur) + "\": " + finalEc.message());
         return false;
     }
     if (!fs::exists(finalStatus) || fs::is_directory(finalStatus))
@@ -483,14 +531,24 @@ private:
 
 std::unique_ptr<JojoDiff::SequentialReader> ExtractExecutableFromBytes(std::vector<uint8_t> data,
                                                                        const std::string &sourceDesc,
-                                                                       std::string *error)
+                                                                       std::string *error,
+                                                                       const std::atomic<bool> *cancel = nullptr)
 {
+    if (IsCancelled(cancel)) {
+        SetError(error, "operation cancelled");
+        return nullptr;
+    }
+    if (data.size() > MAX_EXE_ARCHIVE_BYTES) {
+        SetError(error, "patches: executable payload in \"" + sourceDesc +
+                            "\" exceeds maximum allowed size");
+        return nullptr;
+    }
     if (data.size() >= 2u && data[0] == 'M' && data[1] == 'Z') {
         return std::make_unique<JojoDiff::MemoryReader>(std::move(data));
     }
 
     ZipReader::Archive nested;
-    if (!nested.OpenMemory(data.data(), data.size(), error)) {
+    if (!nested.OpenMemory(std::move(data), error)) {
         if (error)
             *error = "patches: open nested executable archive from \"" + sourceDesc + "\": " + *error;
         return nullptr;
@@ -501,8 +559,8 @@ std::unique_ptr<JojoDiff::SequentialReader> ExtractExecutableFromBytes(std::vect
         if (entries[i].isDirectory)
             continue;
         std::vector<uint8_t> exeBytes;
-        if (!nested.ReadEntry(i, &exeBytes, error)) {
-            if (error) {
+        if (!nested.ReadEntry(i, &exeBytes, error, MAX_EXE_ARCHIVE_BYTES, cancel)) {
+            if (error && !IsCancelled(cancel)) {
                 *error = "patches: extract \"" + entries[i].name +
                          "\" from nested executable archive: " + *error;
             }
@@ -552,15 +610,25 @@ public:
 
     std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(std::string *error) const override
     {
+        return OpenExecutable(error, nullptr);
+    }
+
+    std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(
+        std::string *error, const std::atomic<bool> *cancel) const override
+    {
+        if (IsCancelled(cancel)) {
+            SetError(error, "operation cancelled");
+            return nullptr;
+        }
         size_t entryIndex = 0;
         if (!FindEntry("game.jpp", &entryIndex)) {
             SetError(error, "patches: game.jpp not found in \"" + source_ + "\"");
             return nullptr;
         }
         std::vector<uint8_t> data;
-        if (!archive_.ReadEntry(entryIndex, &data, error))
+        if (!archive_.ReadEntry(entryIndex, &data, error, MAX_EXE_ARCHIVE_BYTES, cancel))
             return nullptr;
-        return ExtractExecutableFromBytes(std::move(data), source_, error);
+        return ExtractExecutableFromBytes(std::move(data), source_, error, cancel);
     }
 
 private:
@@ -609,12 +677,22 @@ public:
 
     std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(std::string *error) const override
     {
+        return OpenExecutable(error, nullptr);
+    }
+
+    std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(
+        std::string *error, const std::atomic<bool> *cancel) const override
+    {
+        if (IsCancelled(cancel)) {
+            SetError(error, "operation cancelled");
+            return nullptr;
+        }
         auto it = index_.find("game.jpp");
         if (it == index_.end()) {
             SetError(error, "patches: game.jpp not found in \"" + root_ + "\"");
             return nullptr;
         }
-        FILE *f = std::fopen(it->second.c_str(), "rb");
+        FILE *f = PathUtil::OpenFileUtf8(it->second, "rb");
         if (!f) {
             const int err = errno;
             SetError(error, "patches: open \"" + it->second + "\": " +
@@ -624,9 +702,22 @@ public:
         std::vector<uint8_t> data;
         uint8_t buf[65536];
         for (;;) {
+            if (IsCancelled(cancel)) {
+                std::fclose(f);
+                SetError(error, "operation cancelled");
+                return nullptr;
+            }
+            errno = 0;
             size_t got = std::fread(buf, 1, sizeof(buf), f);
-            if (got > 0)
+            if (got > 0) {
+                if (got > MAX_EXE_ARCHIVE_BYTES - data.size()) {
+                    std::fclose(f);
+                    SetError(error, "patches: executable archive \"" + it->second +
+                                        "\" exceeds maximum allowed size");
+                    return nullptr;
+                }
                 data.insert(data.end(), buf, buf + got);
+            }
             if (got < sizeof(buf)) {
                 if (std::ferror(f)) {
                     const int err = errno;
@@ -639,7 +730,7 @@ public:
             }
         }
         std::fclose(f);
-        return ExtractExecutableFromBytes(std::move(data), root_, error);
+        return ExtractExecutableFromBytes(std::move(data), root_, error, cancel);
     }
 
 private:
@@ -647,11 +738,54 @@ private:
     std::unordered_map<std::string, std::string> index_;
 };
 
+class RawFileStreamWriter final : public JojoDiff::StreamWriter {
+public:
+    RawFileStreamWriter(FILE *file, std::string label) : file_(file), label_(std::move(label)) {}
+
+    bool Write(const uint8_t *src, size_t bytes, std::string *error) override
+    {
+        if (!file_) {
+            SetError(error, "write to closed file \"" + label_ + "\"");
+            return false;
+        }
+        if (bytes == 0)
+            return true;
+        errno = 0;
+        if (std::fwrite(src, 1, bytes, file_) != bytes) {
+            const int err = errno;
+            SetError(error, "write \"" + label_ + "\": " + std::generic_category().message(err));
+            return false;
+        }
+        return true;
+    }
+
+    bool Flush(std::string *error) override
+    {
+        if (!file_)
+            return true;
+        errno = 0;
+        if (std::fflush(file_) != 0) {
+            const int err = errno;
+            SetError(error, "flush \"" + label_ + "\": " + std::generic_category().message(err));
+            return false;
+        }
+        return true;
+    }
+
+private:
+    FILE *file_ = nullptr;
+    std::string label_;
+};
+
 class HashingFileWriter final : public JojoDiff::StreamWriter {
 public:
-    HashingFileWriter(JojoDiff::FileWriter *file, bool hashSha256, const std::atomic<bool> *cancelA,
-                      const std::atomic<bool> *cancelB)
-        : file_(file), hashSha256_(hashSha256), cancelA_(cancelA), cancelB_(cancelB)
+    HashingFileWriter(JojoDiff::StreamWriter *sink, bool hashSha256, uint64_t maxOutputBytes,
+                      const std::atomic<bool> *cancelA, const std::atomic<bool> *cancelB)
+        : sink_(sink),
+          hashSha256_(hashSha256),
+          maxOutputBytes_(maxOutputBytes),
+          cancelA_(cancelA),
+          cancelB_(cancelB)
     {
     }
 
@@ -663,7 +797,12 @@ public:
         }
         if (bytes == 0)
             return true;
-        if (!file_->Write(src, bytes, error))
+        if (bytes > maxOutputBytes_ || static_cast<uint64_t>(written_) > maxOutputBytes_ - bytes) {
+            SetError(error, "patched output exceeds maximum allowed size (" +
+                                std::to_string(maxOutputBytes_) + " bytes)");
+            return false;
+        }
+        if (!sink_->Write(src, bytes, error))
             return false;
         md5_.Update(src, bytes);
         if (hashSha256_)
@@ -672,15 +811,16 @@ public:
         return true;
     }
 
-    bool Flush(std::string *error) override { return file_->Flush(error); }
+    bool Flush(std::string *error) override { return sink_->Flush(error); }
 
     std::string FinalMd5Hex() { return md5_.FinalHex(); }
     std::string FinalSha256Hex() { return hashSha256_ ? sha256_.FinalHex() : std::string(); }
     int64_t BytesWritten() const { return written_; }
 
 private:
-    JojoDiff::FileWriter *file_ = nullptr;
+    JojoDiff::StreamWriter *sink_ = nullptr;
     bool hashSha256_ = false;
+    uint64_t maxOutputBytes_ = MAX_PATCH_OUTPUT_CAP;
     const std::atomic<bool> *cancelA_ = nullptr;
     const std::atomic<bool> *cancelB_ = nullptr;
     Md5Hasher md5_;
@@ -688,11 +828,12 @@ private:
     int64_t written_ = 0;
 };
 
-bool VerifyFileSha256(const std::string &filePath, const std::string &expectedHex, std::string *error)
+bool VerifyFileSha256(const std::string &filePath, const std::string &expectedHex, std::string *error,
+                      const std::atomic<bool> *cancel = nullptr)
 {
     std::string gotMd5;
     std::string gotSha;
-    if (!HashFile(filePath, true, &gotMd5, &gotSha, error))
+    if (!HashFile(filePath, true, &gotMd5, &gotSha, error, cancel))
         return false;
     if (!EqualsIgnoreCase(gotSha, expectedHex)) {
         SetError(error, "patches: SHA-256 mismatch for \"" + filePath + "\": got " + gotSha +
@@ -708,12 +849,249 @@ void RemoveQuietly(const fs::path &path)
     fs::remove(path, ec);
 }
 
-bool ApplyPatchFile(const fs::path &srcPath, const fs::path &dstPath, const PatchFile &pf,
+bool RefuseSymlinkOrDirectoryTarget(const fs::path &dstPath, std::string *error)
+{
+    std::error_code ec;
+    fs::file_status st = fs::symlink_status(dstPath, ec);
+    if (ec && st.type() == fs::file_type::not_found)
+        return true;
+    if (ec) {
+        SetError(error, "inspect output target \"" + SafePathString(dstPath) + "\": " + ec.message());
+        return false;
+    }
+    if (fs::is_symlink(st)) {
+        SetError(error, "refusing to overwrite symlink in output directory \"" + SafePathString(dstPath) + "\"");
+        return false;
+    }
+    if (fs::is_directory(st)) {
+        SetError(error, "output target \"" + SafePathString(dstPath) + "\" is an existing directory");
+        return false;
+    }
+    return true;
+}
+
+bool EnsureSafeOutputDirectory(const fs::path &outRoot, const fs::path &targetDir, std::string *error)
+{
+    const fs::path normRoot = outRoot.lexically_normal();
+    const fs::path normTarget = targetDir.lexically_normal();
+
+    std::error_code rootEc;
+    fs::file_status rootSt = fs::symlink_status(normRoot, rootEc);
+    if (rootEc && rootSt.type() != fs::file_type::not_found) {
+        SetError(error, "inspect output directory \"" + SafePathString(normRoot) + "\": " + rootEc.message());
+        return false;
+    }
+    if (!rootEc && fs::is_symlink(rootSt)) {
+        SetError(error, "refusing to write through symlink output directory \"" + SafePathString(normRoot) + "\"");
+        return false;
+    }
+    if (!rootEc && fs::exists(rootSt) && !fs::is_directory(rootSt)) {
+        SetError(error, "output path \"" + SafePathString(normRoot) + "\" is not a directory");
+        return false;
+    }
+    if (rootSt.type() == fs::file_type::not_found) {
+        std::error_code mkEc;
+        fs::create_directories(normRoot, mkEc);
+        if (mkEc) {
+            SetError(error, "create output directory \"" + SafePathString(normRoot) + "\": " + mkEc.message());
+            return false;
+        }
+        rootSt = fs::symlink_status(normRoot, rootEc);
+        if (rootEc || fs::is_symlink(rootSt) || !fs::is_directory(rootSt)) {
+            SetError(error, "output directory \"" + SafePathString(normRoot) + "\" is not a safe directory");
+            return false;
+        }
+    }
+
+    fs::path rel = normTarget.lexically_relative(normRoot);
+    if (rel.empty() || rel == ".")
+        return true;
+
+    fs::path cur = normRoot;
+    for (const fs::path &part : rel) {
+        if (part.empty() || part == ".")
+            continue;
+        if (part == "..") {
+            SetError(error, "output path escapes output directory: \"" + SafePathString(normTarget) + "\"");
+            return false;
+        }
+        cur /= part;
+        std::error_code stEc;
+        fs::file_status st = fs::symlink_status(cur, stEc);
+        if (stEc && st.type() != fs::file_type::not_found) {
+            SetError(error, "inspect output subdirectory \"" + SafePathString(cur) + "\": " + stEc.message());
+            return false;
+        }
+        if (st.type() != fs::file_type::not_found) {
+            if (fs::is_symlink(st)) {
+                SetError(error, "refusing to follow symlink subdirectory \"" + SafePathString(cur) + "\"");
+                return false;
+            }
+            if (!fs::is_directory(st)) {
+                SetError(error, "output path component \"" + SafePathString(cur) + "\" is not a directory");
+                return false;
+            }
+            continue;
+        }
+        std::error_code mkEc;
+        fs::create_directory(cur, mkEc);
+        if (mkEc) {
+            SetError(error, "create output subdirectory \"" + SafePathString(cur) + "\": " + mkEc.message());
+            return false;
+        }
+        st = fs::symlink_status(cur, stEc);
+        if (stEc || fs::is_symlink(st) || !fs::is_directory(st)) {
+            SetError(error, "refusing to follow symlink subdirectory \"" + SafePathString(cur) + "\"");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool OpenExclusiveTempFile(const fs::path &dstPath, fs::path *tmpPathOut, FILE **fileOut, std::string *error)
+{
+    *fileOut = nullptr;
+    tmpPathOut->clear();
+    if (!RefuseSymlinkOrDirectoryTarget(dstPath, error))
+        return false;
+
+    fs::path tmpPath = dstPath;
+    tmpPath += ".tmp";
+
+    std::error_code tmpEc;
+    fs::file_status tmpSt = fs::symlink_status(tmpPath, tmpEc);
+    if (!tmpEc && fs::is_symlink(tmpSt)) {
+        SetError(error, "refusing to write through symlink temporary path \"" + SafePathString(tmpPath) + "\"");
+        return false;
+    }
+
+    std::string tmpUtf8;
+    if (!PathToStringNoThrow(tmpPath, &tmpUtf8)) {
+        SetError(error, "unrepresentable temporary output path");
+        return false;
+    }
+
+#ifdef _WIN32
+    std::wstring tmpWide;
+    if (!PathUtil::Utf8ToWide(tmpUtf8, &tmpWide)) {
+        SetError(error, "invalid UTF-8 temporary output path \"" + tmpUtf8 + "\"");
+        return false;
+    }
+    const DWORD existingAttrs = GetFileAttributesW(tmpWide.c_str());
+    if (existingAttrs != INVALID_FILE_ATTRIBUTES && (existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        SetError(error, "refusing to write through reparse point \"" + tmpUtf8 + "\"");
+        return false;
+    }
+    HANDLE h = CreateFileW(tmpWide.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD lastErr = GetLastError();
+        SetError(error, "create temporary output \"" + tmpUtf8 + "\": Windows error " +
+                            std::to_string(static_cast<unsigned long>(lastErr)));
+        return false;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_BINARY | _O_WRONLY);
+    if (fd < 0) {
+        CloseHandle(h);
+        DeleteFileW(tmpWide.c_str());
+        SetError(error, "attach descriptor for temporary output \"" + tmpUtf8 + "\"");
+        return false;
+    }
+    FILE *f = _fdopen(fd, "wb");
+    if (!f) {
+        _close(fd);
+        DeleteFileW(tmpWide.c_str());
+        SetError(error, "attach FILE stream for temporary output \"" + tmpUtf8 + "\"");
+        return false;
+    }
+#else
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    errno = 0;
+    const int fd = ::open(tmpUtf8.c_str(), flags, 0644);
+    if (fd < 0) {
+        const int err = errno;
+        SetError(error, "create temporary output \"" + tmpUtf8 + "\": " +
+                            std::generic_category().message(err));
+        return false;
+    }
+    errno = 0;
+    FILE *f = ::fdopen(fd, "wb");
+    if (!f) {
+        const int err = errno;
+        ::close(fd);
+        RemoveQuietly(tmpPath);
+        SetError(error, "attach FILE stream for temporary output \"" + tmpUtf8 + "\": " +
+                            std::generic_category().message(err));
+        return false;
+    }
+#endif
+
+    *tmpPathOut = std::move(tmpPath);
+    *fileOut = f;
+    return true;
+}
+
+bool CommitTempFile(const fs::path &tmpPath, const fs::path &dstPath, std::string *error)
+{
+    if (!RefuseSymlinkOrDirectoryTarget(dstPath, error)) {
+        RemoveQuietly(tmpPath);
+        return false;
+    }
+    std::string tmpUtf8;
+    std::string dstUtf8;
+    if (!PathToStringNoThrow(tmpPath, &tmpUtf8) || !PathToStringNoThrow(dstPath, &dstUtf8)) {
+        RemoveQuietly(tmpPath);
+        SetError(error, "unrepresentable output path during commit");
+        return false;
+    }
+#ifdef _WIN32
+    std::wstring tmpWide;
+    std::wstring dstWide;
+    if (!PathUtil::Utf8ToWide(tmpUtf8, &tmpWide) || !PathUtil::Utf8ToWide(dstUtf8, &dstWide)) {
+        RemoveQuietly(tmpPath);
+        SetError(error, "invalid UTF-8 path during commit");
+        return false;
+    }
+    const DWORD dstAttrs = GetFileAttributesW(dstWide.c_str());
+    if (dstAttrs != INVALID_FILE_ATTRIBUTES && (dstAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        RemoveQuietly(tmpPath);
+        SetError(error, "refusing to overwrite reparse point \"" + dstUtf8 + "\"");
+        return false;
+    }
+    if (!MoveFileExW(tmpWide.c_str(), dstWide.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD lastErr = GetLastError();
+        RemoveQuietly(tmpPath);
+        SetError(error, "commit output \"" + dstUtf8 + "\": Windows error " +
+                            std::to_string(static_cast<unsigned long>(lastErr)));
+        return false;
+    }
+#else
+    errno = 0;
+    if (::rename(tmpUtf8.c_str(), dstUtf8.c_str()) != 0) {
+        const int err = errno;
+        RemoveQuietly(tmpPath);
+        SetError(error, "commit output \"" + dstUtf8 + "\": " + std::generic_category().message(err));
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool ApplyPatchFile(const fs::path &srcPath, const fs::path &dstPath, uint64_t srcSize, const PatchFile &pf,
                     const PatchProvider *provider, std::mutex *openMu, const std::atomic<bool> *cancelA,
                     const std::atomic<bool> *cancelB, int64_t *bytesWritten, std::string *error)
 {
+    std::string srcUtf8;
+    if (!PathToStringNoThrow(srcPath, &srcUtf8)) {
+        SetError(error, "unrepresentable source path for " + pf.path);
+        return false;
+    }
     JojoDiff::FileRandomReader srcReader;
-    if (!srcReader.Open(srcPath.string(), error))
+    if (!srcReader.Open(srcUtf8, error))
         return false;
 
     std::unique_ptr<JojoDiff::SequentialReader> patchReader;
@@ -727,31 +1105,38 @@ bool ApplyPatchFile(const fs::path &srcPath, const fs::path &dstPath, const Patc
         return false;
     }
 
-    JojoDiff::FileWriter dstFile;
-    if (!dstFile.Open(dstPath.string(), error))
+    fs::path tmpPath;
+    FILE *tmpFile = nullptr;
+    if (!OpenExclusiveTempFile(dstPath, &tmpPath, &tmpFile, error))
         return false;
 
-    HashingFileWriter writer(&dstFile, !pf.sha256.empty(), cancelA, cancelB);
+    const uint64_t paddedSrc =
+        srcSize > MAX_PATCH_OUTPUT_CAP ? MAX_PATCH_OUTPUT_CAP : srcSize + (256ULL * 1024u * 1024u);
+    const uint64_t maxOutBytes = std::min(MAX_PATCH_OUTPUT_CAP, std::max(MIN_PATCH_OUTPUT_CAP, paddedSrc));
+
+    RawFileStreamWriter rawSink(tmpFile, SafePathString(tmpPath));
+    HashingFileWriter writer(&rawSink, !pf.sha256.empty(), maxOutBytes, cancelA, cancelB);
     std::string applyErr;
     bool applyOk = JojoDiff::Apply(&srcReader, patchReader.get(), &writer, &applyErr);
-    std::string closeErr;
-    bool closeOk = dstFile.Close(&closeErr);
+    errno = 0;
+    const int closeRc = std::fclose(tmpFile);
+    const int closeErr = (closeRc != 0) ? errno : 0;
 
     if (!applyOk) {
-        RemoveQuietly(dstPath);
+        RemoveQuietly(tmpPath);
         SetError(error, "apply patch to " + pf.path + ": " + applyErr);
         return false;
     }
-    if (!closeOk) {
-        RemoveQuietly(dstPath);
-        SetError(error, "close patched " + pf.path + ": " + closeErr);
+    if (closeRc != 0) {
+        RemoveQuietly(tmpPath);
+        SetError(error, "close patched " + pf.path + ": " + std::generic_category().message(closeErr));
         return false;
     }
 
     std::string gotMd5 = writer.FinalMd5Hex();
     std::string gotSha = writer.FinalSha256Hex();
     if (!pf.MatchesPatched(gotMd5, gotSha)) {
-        RemoveQuietly(dstPath);
+        RemoveQuietly(tmpPath);
         if (!EqualsIgnoreCase(gotMd5, pf.md5)) {
             SetError(error, "patch verification failed for " + pf.path + ": MD5 mismatch (got " + gotMd5 +
                                 ", want " + pf.md5 + ")");
@@ -761,6 +1146,9 @@ bool ApplyPatchFile(const fs::path &srcPath, const fs::path &dstPath, const Patc
         }
         return false;
     }
+
+    if (!CommitTempFile(tmpPath, dstPath, error))
+        return false;
 
     *bytesWritten = writer.BytesWritten();
     return true;
@@ -772,13 +1160,17 @@ bool ExtractExecutableToOutput(const fs::path &outputDir, Edition edition, const
                                std::vector<uint8_t> *buf, int64_t *bytesWritten,
                                std::vector<std::string> *namesOut, std::string *error)
 {
+    if (IsCancelled(cancelA, cancelB)) {
+        SetError(error, "operation cancelled");
+        return false;
+    }
     std::unique_ptr<JojoDiff::SequentialReader> exeReader;
     {
         std::lock_guard<std::mutex> lock(*openMu);
-        exeReader = provider->OpenExecutable(error);
+        exeReader = provider->OpenExecutable(error, cancelA);
     }
     if (!exeReader) {
-        if (error)
+        if (error && !IsCancelled(cancelA, cancelB))
             *error = "open PC 1.0 executable from patches: " + *error;
         return false;
     }
@@ -787,26 +1179,31 @@ bool ExtractExecutableToOutput(const fs::path &outputDir, Edition edition, const
     if (edition == EditionSteam)
         names.push_back("gta-sa.exe");
 
-    std::vector<fs::path> paths;
-    std::vector<std::unique_ptr<JojoDiff::FileWriter>> writers;
+    std::vector<fs::path> dstPaths;
+    std::vector<fs::path> tmpPaths;
+    std::vector<FILE *> files;
     auto cleanup = [&]() {
-        for (auto &w : writers) {
-            std::string ignored;
-            w->Close(&ignored);
+        for (FILE *&f : files) {
+            if (f) {
+                std::fclose(f);
+                f = nullptr;
+            }
         }
-        for (const auto &p : paths)
+        for (const auto &p : tmpPaths)
             RemoveQuietly(p);
     };
 
     for (const std::string &name : names) {
-        fs::path full = outputDir / name;
-        auto w = std::make_unique<JojoDiff::FileWriter>();
-        if (!w->Open(full.string(), error)) {
+        fs::path full = outputDir / PathUtil::PathFromUtf8(name);
+        fs::path tmpPath;
+        FILE *f = nullptr;
+        if (!OpenExclusiveTempFile(full, &tmpPath, &f, error)) {
             cleanup();
             return false;
         }
-        paths.push_back(full);
-        writers.push_back(std::move(w));
+        dstPaths.push_back(std::move(full));
+        tmpPaths.push_back(std::move(tmpPath));
+        files.push_back(f);
     }
 
     Md5Hasher md5;
@@ -824,9 +1221,18 @@ bool ExtractExecutableToOutput(const fs::path &outputDir, Edition edition, const
         }
         if (got == 0)
             break;
-        for (auto &w : writers) {
-            if (!w->Write(buf->data(), got, error)) {
+        if (got > MAX_EXE_ARCHIVE_BYTES || static_cast<uint64_t>(singleSize) > MAX_EXE_ARCHIVE_BYTES - got) {
+            cleanup();
+            SetError(error, "PC 1.0 executable exceeds maximum allowed size");
+            return false;
+        }
+        for (size_t i = 0; i < files.size(); i++) {
+            errno = 0;
+            if (std::fwrite(buf->data(), 1, got, files[i]) != got) {
+                const int err = errno;
                 cleanup();
+                SetError(error, "write \"" + SafePathString(tmpPaths[i]) + "\": " +
+                                    std::generic_category().message(err));
                 return false;
             }
         }
@@ -834,9 +1240,15 @@ bool ExtractExecutableToOutput(const fs::path &outputDir, Edition edition, const
         singleSize += static_cast<int64_t>(got);
     }
 
-    for (auto &w : writers) {
-        if (!w->Close(error)) {
+    for (size_t i = 0; i < files.size(); i++) {
+        errno = 0;
+        const int rc = std::fclose(files[i]);
+        const int err = (rc != 0) ? errno : 0;
+        files[i] = nullptr;
+        if (rc != 0) {
             cleanup();
+            SetError(error, "close \"" + SafePathString(tmpPaths[i]) + "\": " +
+                                std::generic_category().message(err));
             return false;
         }
     }
@@ -849,12 +1261,17 @@ bool ExtractExecutableToOutput(const fs::path &outputDir, Edition edition, const
         return false;
     }
 
-    for (const auto &p : paths) {
+    for (size_t i = 0; i < tmpPaths.size(); i++) {
         std::error_code permEc;
-        fs::permissions(p,
+        fs::permissions(tmpPaths[i],
                         fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
                             fs::perms::others_read | fs::perms::others_exec,
                         fs::perm_options::replace, permEc);
+        if (!CommitTempFile(tmpPaths[i], dstPaths[i], error)) {
+            for (size_t j = i + 1; j < tmpPaths.size(); j++)
+                RemoveQuietly(tmpPaths[j]);
+            return false;
+        }
     }
 
     *bytesWritten = singleSize * static_cast<int64_t>(names.size());
@@ -867,20 +1284,22 @@ bool CopyFileWithVerify(const fs::path &srcPath, const fs::path &dstPath, fs::pe
                         const std::atomic<bool> *cancelB, std::vector<uint8_t> *buf,
                         int64_t *bytesWritten, std::string *error)
 {
-    FILE *src = std::fopen(srcPath.string().c_str(), "rb");
+    std::string srcUtf8;
+    if (!PathToStringNoThrow(srcPath, &srcUtf8)) {
+        SetError(error, "unrepresentable source file path");
+        return false;
+    }
+    FILE *src = PathUtil::OpenFileUtf8(srcUtf8, "rb");
     if (!src) {
         const int err = errno;
-        SetError(error, "open \"" + SafePathString(srcPath) + "\": " +
-                            std::generic_category().message(err));
+        SetError(error, "open \"" + srcUtf8 + "\": " + std::generic_category().message(err));
         return false;
     }
 
-    FILE *dst = std::fopen(dstPath.string().c_str(), "wb");
-    if (!dst) {
-        const int err = errno;
+    fs::path tmpPath;
+    FILE *dst = nullptr;
+    if (!OpenExclusiveTempFile(dstPath, &tmpPath, &dst, error)) {
         std::fclose(src);
-        SetError(error, "create \"" + SafePathString(dstPath) + "\": " +
-                            std::generic_category().message(err));
         return false;
     }
 
@@ -897,11 +1316,13 @@ bool CopyFileWithVerify(const fs::path &srcPath, const fs::path &dstPath, fs::pe
             copyOk = false;
             break;
         }
+        errno = 0;
         size_t got = std::fread(buf->data(), 1, buf->size(), src);
         if (got > 0) {
+            errno = 0;
             if (std::fwrite(buf->data(), 1, got, dst) != got) {
                 const int err = errno;
-                SetError(error, "write \"" + SafePathString(dstPath) + "\": " +
+                SetError(error, "write \"" + SafePathString(tmpPath) + "\": " +
                                     std::generic_category().message(err));
                 copyOk = false;
                 break;
@@ -916,8 +1337,7 @@ bool CopyFileWithVerify(const fs::path &srcPath, const fs::path &dstPath, fs::pe
         if (got < buf->size()) {
             if (std::ferror(src)) {
                 const int err = errno;
-                SetError(error, "read \"" + SafePathString(srcPath) + "\": " +
-                                    std::generic_category().message(err));
+                SetError(error, "read \"" + srcUtf8 + "\": " + std::generic_category().message(err));
                 copyOk = false;
             }
             break;
@@ -925,15 +1345,16 @@ bool CopyFileWithVerify(const fs::path &srcPath, const fs::path &dstPath, fs::pe
     }
 
     std::fclose(src);
+    errno = 0;
     int closeRc = std::fclose(dst);
     const int closeErr = (closeRc != 0) ? errno : 0;
     if (!copyOk) {
-        RemoveQuietly(dstPath);
+        RemoveQuietly(tmpPath);
         return false;
     }
     if (closeRc != 0) {
-        RemoveQuietly(dstPath);
-        SetError(error, "close \"" + SafePathString(dstPath) + "\": " +
+        RemoveQuietly(tmpPath);
+        SetError(error, "close \"" + SafePathString(tmpPath) + "\": " +
                             std::generic_category().message(closeErr));
         return false;
     }
@@ -942,7 +1363,7 @@ bool CopyFileWithVerify(const fs::path &srcPath, const fs::path &dstPath, fs::pe
         std::string gotMd5 = md5.FinalHex();
         std::string gotSha = doSha ? sha256.FinalHex() : std::string();
         if (!verifyPf->MatchesVerify(gotMd5, gotSha)) {
-            RemoveQuietly(dstPath);
+            RemoveQuietly(tmpPath);
             if (!verifyPf->MatchesAnyMD5(gotMd5)) {
                 SetError(error, "PC 1.0 verification failed for " + verifyPf->path + ": MD5 mismatch (got " +
                                     gotMd5 + ", want " + verifyPf->md5 + ")");
@@ -955,7 +1376,10 @@ bool CopyFileWithVerify(const fs::path &srcPath, const fs::path &dstPath, fs::pe
     }
 
     std::error_code permEc;
-    fs::permissions(dstPath, mode, fs::perm_options::replace, permEc);
+    fs::permissions(tmpPath, mode, fs::perm_options::replace, permEc);
+
+    if (!CommitTempFile(tmpPath, dstPath, error))
+        return false;
 
     *bytesWritten = total;
     return true;
@@ -1495,17 +1919,17 @@ std::string DefaultCachePath(const std::string &cacheDir)
 {
     std::string trimmed = TrimWhitespace(cacheDir);
     if (!trimmed.empty())
-        return (fs::path(trimmed) / DEFAULT_PATCHES_FILE).string();
+        return SafePathString(PathUtil::PathFromUtf8(trimmed) / DEFAULT_PATCHES_FILE);
 
     fs::path base;
 #ifdef _WIN32
-    const char *localAppData = std::getenv("LOCALAPPDATA");
-    if (localAppData && localAppData[0] != '\0') {
+    const wchar_t *localAppData = _wgetenv(L"LOCALAPPDATA");
+    if (localAppData && localAppData[0] != L'\0') {
         base = fs::path(localAppData);
     } else {
-        const char *profile = std::getenv("USERPROFILE");
-        if (profile && profile[0] != '\0')
-            base = fs::path(profile) / "AppData" / "Local";
+        const wchar_t *profile = _wgetenv(L"USERPROFILE");
+        if (profile && profile[0] != L'\0')
+            base = fs::path(profile) / L"AppData" / L"Local";
     }
 #elif defined(__APPLE__)
     const char *home = std::getenv("HOME");
@@ -1523,16 +1947,28 @@ std::string DefaultCachePath(const std::string &cacheDir)
 #endif
     if (base.empty())
         return "";
-    return (base / CACHE_APP_DIR_NAME / DEFAULT_PATCHES_FILE).string();
+    std::string result;
+    if (!PathToStringNoThrow(base / CACHE_APP_DIR_NAME / DEFAULT_PATCHES_FILE, &result))
+        return "";
+    return result;
 }
 
 std::unique_ptr<PatchProvider> OpenZipPatchProvider(const std::string &zipPath,
-                                                    const std::string &expectedSha256, std::string *error)
+                                                    const std::string &expectedSha256, std::string *error,
+                                                    const std::atomic<bool> *cancel)
 {
+    if (IsCancelled(cancel)) {
+        SetError(error, "operation cancelled");
+        return nullptr;
+    }
     std::string sha = TrimWhitespace(expectedSha256);
-    if (!sha.empty() && !VerifyFileSha256(zipPath, sha, error))
+    if (!sha.empty() && !VerifyFileSha256(zipPath, sha, error, cancel))
         return nullptr;
 
+    if (IsCancelled(cancel)) {
+        SetError(error, "operation cancelled");
+        return nullptr;
+    }
     ZipReader::Archive archive;
     if (!archive.OpenFile(zipPath, error)) {
         if (error)
@@ -1554,9 +1990,14 @@ std::unique_ptr<PatchProvider> OpenMemoryZipPatchProvider(const uint8_t *data, s
     return std::make_unique<ZipPatchProvider>(std::move(archive), "<memory>");
 }
 
-std::unique_ptr<PatchProvider> OpenDirPatchProvider(const std::string &baseDir, std::string *error)
+std::unique_ptr<PatchProvider> OpenDirPatchProvider(const std::string &baseDir, std::string *error,
+                                                    const std::atomic<bool> *cancel)
 {
-    fs::path root = LocatePatchesRoot(fs::path(baseDir).lexically_normal());
+    if (IsCancelled(cancel)) {
+        SetError(error, "operation cancelled");
+        return nullptr;
+    }
+    fs::path root = LocatePatchesRoot(PathUtil::PathFromUtf8(baseDir).lexically_normal());
     std::error_code stEc;
     if (!fs::is_directory(root, stEc) || stEc) {
         SetError(error, "patches: \"" + baseDir + "\" is not a readable directory");
@@ -1568,6 +2009,10 @@ std::unique_ptr<PatchProvider> OpenDirPatchProvider(const std::string &baseDir, 
     fs::recursive_directory_iterator it(root, ec);
     fs::recursive_directory_iterator end;
     while (!ec && it != end) {
+        if (IsCancelled(cancel)) {
+            SetError(error, "operation cancelled");
+            return nullptr;
+        }
         const fs::path fullPath = it->path();
         std::error_code entryEc;
         bool isDir = it->is_directory(entryEc);
@@ -1587,27 +2032,31 @@ std::unique_ptr<PatchProvider> OpenDirPatchProvider(const std::string &baseDir, 
         it.increment(ec);
     }
     if (ec) {
-        SetError(error, "patches: index directory \"" + root.string() + "\": " + ec.message());
+        SetError(error, "patches: index directory \"" + SafePathString(root) + "\": " + ec.message());
         return nullptr;
     }
 
-    return std::make_unique<DirPatchProvider>(root.string(), std::move(index));
+    return std::make_unique<DirPatchProvider>(SafePathString(root), std::move(index));
 }
 
 std::unique_ptr<PatchProvider> OpenPatchProvider(const PatchSourceOptions &opts, std::string *error)
 {
+    if (IsCancelled(opts.cancel)) {
+        SetError(error, "operation cancelled");
+        return nullptr;
+    }
     std::string localPath = TrimWhitespace(opts.path);
     if (!localPath.empty()) {
         std::error_code ec;
-        fs::file_status st = fs::status(fs::path(localPath), ec);
+        fs::file_status st = fs::status(PathUtil::PathFromUtf8(localPath), ec);
         if (ec || !fs::exists(st)) {
             SetError(error, "patches: stat \"" + localPath + "\": " +
                                 (ec ? ec.message() : std::string("path does not exist")));
             return nullptr;
         }
         if (fs::is_directory(st))
-            return OpenDirPatchProvider(localPath, error);
-        return OpenZipPatchProvider(localPath, opts.expectedSha256, error);
+            return OpenDirPatchProvider(localPath, error, opts.cancel);
+        return OpenZipPatchProvider(localPath, opts.expectedSha256, error, opts.cancel);
     }
 
     std::string cachePath = DefaultCachePath(opts.cacheDir);
@@ -1618,7 +2067,7 @@ std::unique_ptr<PatchProvider> OpenPatchProvider(const PatchSourceOptions &opts,
     }
 
     std::error_code ec;
-    fs::file_status st = fs::status(fs::path(cachePath), ec);
+    fs::file_status st = fs::status(PathUtil::PathFromUtf8(cachePath), ec);
     if (ec || !fs::exists(st)) {
         SetError(error, "patches: " + std::string(DEFAULT_PATCHES_FILE) + " not found at \"" + cachePath +
                             "\"; place " + std::string(DEFAULT_PATCHES_FILE) + " there or pass an explicit path");
@@ -1632,7 +2081,7 @@ std::unique_ptr<PatchProvider> OpenPatchProvider(const PatchSourceOptions &opts,
     std::string sha = TrimWhitespace(opts.expectedSha256);
     if (sha.empty() && opts.verifyDefaultSha256)
         sha = DEFAULT_PATCHES_SHA256;
-    return OpenZipPatchProvider(cachePath, sha, error);
+    return OpenZipPatchProvider(cachePath, sha, error, opts.cancel);
 }
 
 // --- Validation and Edition Detection ---
@@ -1649,7 +2098,7 @@ bool ValidateDirs(const std::string &sourceDir, const std::string &outputDir, st
     }
 
     std::error_code ec;
-    fs::path absSrc = fs::absolute(fs::path(sourceDir), ec);
+    fs::path absSrc = fs::absolute(PathUtil::PathFromUtf8(sourceDir), ec);
     if (ec) {
         SetError(error, "resolve source directory: " + ec.message());
         return false;
@@ -1665,9 +2114,15 @@ bool ValidateDirs(const std::string &sourceDir, const std::string &outputDir, st
         return false;
     }
 
-    fs::path absOut = fs::absolute(fs::path(outputDir), ec);
+    fs::path absOut = fs::absolute(PathUtil::PathFromUtf8(outputDir), ec);
     if (ec) {
         SetError(error, "resolve output directory: " + ec.message());
+        return false;
+    }
+    std::error_code outSymEc;
+    fs::file_status outSymStatus = fs::symlink_status(absOut, outSymEc);
+    if (!outSymEc && fs::is_symlink(outSymStatus)) {
+        SetError(error, "output directory \"" + outputDir + "\" must not be a symlink");
         return false;
     }
     std::error_code outEc;
@@ -1740,7 +2195,7 @@ bool DetectEdition(const std::string &dir, EditionResult *out, std::string *erro
         defaultManifest = DefaultManifest();
 
     std::error_code ec;
-    fs::path root(dir);
+    fs::path root = PathUtil::PathFromUtf8(dir);
     fs::file_status st = fs::status(root, ec);
     if (ec || !fs::exists(st)) {
         SetError(error, "stat game directory \"" + dir + "\": " +
@@ -1766,17 +2221,23 @@ bool DetectEdition(const std::string &dir, EditionResult *out, std::string *erro
         if (!found)
             continue;
 
+        std::string exeUtf8;
+        if (!PathToStringNoThrow(exePath, &exeUtf8)) {
+            SetError(error, "unrepresentable executable path");
+            return false;
+        }
         std::string md5Hex;
-        if (!HashFile(exePath.string(), false, &md5Hex, nullptr, error, cancel))
+        if (!HashFile(exeUtf8, false, &md5Hex, nullptr, error, cancel))
             return false;
         auto it = manifest.exeEditions.find(AsciiLower(md5Hex));
+        const std::string exeBase = SafePathString(exePath.filename());
         if (it != manifest.exeEditions.end() && it->second != EditionUnknown) {
             out->edition = it->second;
-            out->detail = exePath.filename().string() + " MD5 " + md5Hex;
+            out->detail = exeBase + " MD5 " + md5Hex;
             return true;
         }
         if (unknownExeDetail.empty())
-            unknownExeDetail = "unrecognized " + exePath.filename().string() + " MD5 " + md5Hex;
+            unknownExeDetail = "unrecognized " + exeBase + " MD5 " + md5Hex;
     }
 
     if (!unknownExeDetail.empty()) {
@@ -1803,8 +2264,13 @@ bool DetectEdition(const std::string &dir, EditionResult *out, std::string *erro
         return true;
     }
 
+    std::string mainUtf8;
+    if (!PathToStringNoThrow(mainPath, &mainUtf8)) {
+        SetError(error, "unrepresentable path for " + mainScm->path);
+        return false;
+    }
     std::string mainMd5;
-    if (!HashFile(mainPath.string(), false, &mainMd5, nullptr, error, cancel))
+    if (!HashFile(mainUtf8, false, &mainMd5, nullptr, error, cancel))
         return false;
     if (mainScm->MatchesAnyMD5(mainMd5)) {
         out->edition = Edition10;
@@ -1858,40 +2324,66 @@ bool DetectEdition(const std::string &dir, EditionResult *out, std::string *erro
     std::vector<std::thread> pool;
     pool.reserve(static_cast<size_t>(workers));
     for (int w = 0; w < workers; w++) {
-        pool.emplace_back([&]() {
-            for (;;) {
-                if (localCancel.load(std::memory_order_relaxed) || IsCancelled(cancel))
-                    return;
-                size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= toCheck.size())
-                    return;
-                const ResolvedPatch &item = toCheck[idx];
-                std::string gotMd5;
-                std::string hashErr;
-                if (!HashFileInternal(item.path.string(), false, &gotMd5, nullptr, &hashErr, cancel,
-                                      &localCancel)) {
-                    if (!localCancel.load(std::memory_order_relaxed) && !IsCancelled(cancel)) {
+        try {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    if (localCancel.load(std::memory_order_relaxed) || IsCancelled(cancel))
+                        return;
+                    size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= toCheck.size())
+                        return;
+                    const ResolvedPatch &item = toCheck[idx];
+                    std::string itemUtf8;
+                    if (!PathToStringNoThrow(item.path, &itemUtf8)) {
                         std::lock_guard<std::mutex> lock(mu);
                         if (firstErr.empty()) {
-                            firstErr = "hash " + item.pf->path + ": " + hashErr;
+                            firstErr = "unrepresentable path for " + item.pf->path;
                             localCancel.store(true, std::memory_order_relaxed);
                         }
+                        return;
                     }
-                    return;
-                }
-                if (item.pf->MatchesAnyMD5(gotMd5)) {
-                    std::lock_guard<std::mutex> lock(mu);
-                    if (matchedPath.empty()) {
-                        matchedPath = item.pf->path;
-                        localCancel.store(true, std::memory_order_relaxed);
+                    std::string gotMd5;
+                    std::string hashErr;
+                    if (!HashFileInternal(itemUtf8, false, &gotMd5, nullptr, &hashErr, cancel, &localCancel)) {
+                        if (!localCancel.load(std::memory_order_relaxed) && !IsCancelled(cancel)) {
+                            std::lock_guard<std::mutex> lock(mu);
+                            if (firstErr.empty()) {
+                                firstErr = "hash " + item.pf->path + ": " + hashErr;
+                                localCancel.store(true, std::memory_order_relaxed);
+                            }
+                        }
+                        return;
                     }
-                    return;
+                    if (item.pf->MatchesAnyMD5(gotMd5)) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        if (matchedPath.empty()) {
+                            matchedPath = item.pf->path;
+                            localCancel.store(true, std::memory_order_relaxed);
+                        }
+                        return;
+                    }
                 }
+            });
+        } catch (const std::exception &ex) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (firstErr.empty()) {
+                firstErr = std::string("failed to start detection worker thread: ") + ex.what();
+                localCancel.store(true, std::memory_order_relaxed);
             }
-        });
+            break;
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (firstErr.empty()) {
+                firstErr = "failed to start detection worker thread";
+                localCancel.store(true, std::memory_order_relaxed);
+            }
+            break;
+        }
     }
-    for (auto &t : pool)
-        t.join();
+    for (auto &t : pool) {
+        if (t.joinable())
+            t.join();
+    }
 
     if (!firstErr.empty()) {
         SetError(error, firstErr);
@@ -1970,7 +2462,7 @@ bool Run(const Options &opts, Result *result, std::string *error)
     std::unordered_map<std::string, size_t> lowerToIndex;
     int skippedFiles = 0;
 
-    fs::path srcRoot(opts.sourceDir);
+    fs::path srcRoot = PathUtil::PathFromUtf8(opts.sourceDir);
     std::error_code walkEc;
     fs::recursive_directory_iterator it(srcRoot, fs::directory_options::none, walkEc);
     fs::recursive_directory_iterator end;
@@ -2073,7 +2565,7 @@ bool Run(const Options &opts, Result *result, std::string *error)
             activePatches[lower] = &pf;
             if (lowerToIndex.find(lower) == lowerToIndex.end())
                 missingRequired.push_back(pf.path);
-        } else if (edition == Edition10) {
+        } else if (edition == Edition10 || edition == Edition20 || edition == Edition101) {
             if (lowerToIndex.find(lower) == lowerToIndex.end())
                 missingRequired.push_back(pf.path);
         }
@@ -2105,12 +2597,12 @@ bool Run(const Options &opts, Result *result, std::string *error)
         bool verify10 = false;
     };
 
-    fs::path outRoot(opts.outputDir);
+    fs::path outRoot = PathUtil::PathFromUtf8(opts.outputDir);
     std::vector<WorkItem> items;
     items.reserve(walked.size() + (replaceExe ? 1u : 0u));
 
     for (const WalkedFile &wf : walked) {
-        fs::path dstPath = outRoot / fs::path(wf.rel);
+        fs::path dstPath = outRoot / PathUtil::PathFromUtf8(wf.rel);
         std::string lower = AsciiLower(wf.rel);
         auto patchIt = activePatches.find(lower);
         if (patchIt != activePatches.end()) {
@@ -2131,7 +2623,7 @@ bool Run(const Options &opts, Result *result, std::string *error)
         item.rel = wf.rel;
         item.mode = wf.mode;
         item.size = wf.size;
-        if (edition == Edition10) {
+        if (edition == Edition10 || edition == Edition20 || edition == Edition101) {
             auto mIt = manifestByLower.find(lower);
             if (mIt != manifestByLower.end()) {
                 item.pf = mIt->second;
@@ -2150,25 +2642,26 @@ bool Run(const Options &opts, Result *result, std::string *error)
         items.push_back(std::move(item));
     }
 
-    std::error_code mkEc;
-    fs::create_directories(outRoot, mkEc);
-    if (mkEc) {
-        SetError(error, "create output directory \"" + opts.outputDir + "\": " + mkEc.message());
+    if (!EnsureSafeOutputDirectory(outRoot, outRoot, error))
         return false;
-    }
 
     std::set<std::string> createdDirs;
-    createdDirs.insert(outRoot.lexically_normal().string());
+    std::string outRootKey;
+    if (!PathToStringNoThrow(outRoot.lexically_normal(), &outRootKey)) {
+        SetError(error, "unrepresentable output directory path");
+        return false;
+    }
+    createdDirs.insert(outRootKey);
     for (const WorkItem &item : items) {
         fs::path parent = item.dstPath.parent_path().lexically_normal();
-        std::string key = parent.string();
+        std::string key;
+        if (!PathToStringNoThrow(parent, &key)) {
+            SetError(error, "unrepresentable output subdirectory path");
+            return false;
+        }
         if (createdDirs.insert(key).second) {
-            std::error_code subEc;
-            fs::create_directories(parent, subEc);
-            if (subEc) {
-                SetError(error, "create output subdirectory \"" + key + "\": " + subEc.message());
+            if (!EnsureSafeOutputDirectory(outRoot, parent, error))
                 return false;
-            }
         }
     }
 
@@ -2219,69 +2712,79 @@ bool Run(const Options &opts, Result *result, std::string *error)
     std::vector<std::thread> pool;
     pool.reserve(static_cast<size_t>(workers));
     for (int w = 0; w < workers; w++) {
-        pool.emplace_back([&]() {
-            std::vector<uint8_t> buf(COPY_BUFFER_SIZE);
-            for (;;) {
-                if (localCancel.load(std::memory_order_relaxed) || IsCancelled(opts.cancel))
-                    return;
-                size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= items.size())
-                    return;
-                const WorkItem &item = items[idx];
+        try {
+            pool.emplace_back([&]() {
+                std::vector<uint8_t> buf(COPY_BUFFER_SIZE);
+                for (;;) {
+                    if (localCancel.load(std::memory_order_relaxed) || IsCancelled(opts.cancel))
+                        return;
+                    size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= items.size())
+                        return;
+                    const WorkItem &item = items[idx];
 
-                if (item.kind == WorkKind::Patch) {
-                    int64_t n = 0;
-                    std::string err;
-                    if (!ApplyPatchFile(item.srcPath, item.dstPath, *item.pf, opts.provider, &openMu,
-                                        opts.cancel, &localCancel, &n, &err)) {
-                        setErr(err);
-                        return;
+                    if (item.kind == WorkKind::Patch) {
+                        int64_t n = 0;
+                        std::string err;
+                        if (!ApplyPatchFile(item.srcPath, item.dstPath, item.size, *item.pf, opts.provider, &openMu,
+                                            opts.cancel, &localCancel, &n, &err)) {
+                            setErr(err);
+                            return;
+                        }
+                        bytesWritten.fetch_add(n, std::memory_order_relaxed);
+                        patchedCount.fetch_add(1, std::memory_order_relaxed);
+                        if (!item.pf->sha256.empty())
+                            logLine("  [PATCHED]  " + item.pf->path + " (MD5 + SHA-256 verified)\n");
+                        else
+                            logLine("  [PATCHED]  " + item.pf->path + " (MD5 verified)\n");
+                        reportProgress(item.pf->path);
+                    } else if (item.kind == WorkKind::Exe) {
+                        int64_t n = 0;
+                        std::vector<std::string> names;
+                        std::string err;
+                        if (!ExtractExecutableToOutput(outRoot, edition, manifest.targetExeMd5, opts.provider,
+                                                       &openMu, opts.cancel, &localCancel, &buf, &n, &names,
+                                                       &err)) {
+                            setErr(err);
+                            return;
+                        }
+                        bytesWritten.fetch_add(n, std::memory_order_relaxed);
+                        exeReplaced.store(true, std::memory_order_relaxed);
+                        std::string joined;
+                        for (size_t i = 0; i < names.size(); i++) {
+                            if (i > 0)
+                                joined += ", ";
+                            joined += names[i];
+                        }
+                        logLine("  [EXE]      " + joined + " (MD5 verified)\n");
+                        reportProgress("gta_sa.exe");
+                    } else {
+                        int64_t n = 0;
+                        std::string err;
+                        const PatchFile *verifyPf = item.verify10 ? item.pf : nullptr;
+                        if (!CopyFileWithVerify(item.srcPath, item.dstPath, item.mode, verifyPf, opts.cancel,
+                                                &localCancel, &buf, &n, &err)) {
+                            setErr(err);
+                            return;
+                        }
+                        bytesWritten.fetch_add(n, std::memory_order_relaxed);
+                        copiedCount.fetch_add(1, std::memory_order_relaxed);
+                        reportProgress(item.rel);
                     }
-                    bytesWritten.fetch_add(n, std::memory_order_relaxed);
-                    patchedCount.fetch_add(1, std::memory_order_relaxed);
-                    if (!item.pf->sha256.empty())
-                        logLine("  [PATCHED]  " + item.pf->path + " (MD5 + SHA-256 verified)\n");
-                    else
-                        logLine("  [PATCHED]  " + item.pf->path + " (MD5 verified)\n");
-                    reportProgress(item.pf->path);
-                } else if (item.kind == WorkKind::Exe) {
-                    int64_t n = 0;
-                    std::vector<std::string> names;
-                    std::string err;
-                    if (!ExtractExecutableToOutput(outRoot, edition, manifest.targetExeMd5, opts.provider,
-                                                   &openMu, opts.cancel, &localCancel, &buf, &n, &names,
-                                                   &err)) {
-                        setErr(err);
-                        return;
-                    }
-                    bytesWritten.fetch_add(n, std::memory_order_relaxed);
-                    exeReplaced.store(true, std::memory_order_relaxed);
-                    std::string joined;
-                    for (size_t i = 0; i < names.size(); i++) {
-                        if (i > 0)
-                            joined += ", ";
-                        joined += names[i];
-                    }
-                    logLine("  [EXE]      " + joined + " (MD5 verified)\n");
-                    reportProgress("gta_sa.exe");
-                } else {
-                    int64_t n = 0;
-                    std::string err;
-                    const PatchFile *verifyPf = item.verify10 ? item.pf : nullptr;
-                    if (!CopyFileWithVerify(item.srcPath, item.dstPath, item.mode, verifyPf, opts.cancel,
-                                            &localCancel, &buf, &n, &err)) {
-                        setErr(err);
-                        return;
-                    }
-                    bytesWritten.fetch_add(n, std::memory_order_relaxed);
-                    copiedCount.fetch_add(1, std::memory_order_relaxed);
-                    reportProgress(item.rel);
                 }
-            }
-        });
+            });
+        } catch (const std::exception &ex) {
+            setErr(std::string("failed to start downgrade worker thread: ") + ex.what());
+            break;
+        } catch (...) {
+            setErr("failed to start downgrade worker thread");
+            break;
+        }
     }
-    for (auto &t : pool)
-        t.join();
+    for (auto &t : pool) {
+        if (t.joinable())
+            t.join();
+    }
 
     if (!firstErr.empty()) {
         SetError(error, firstErr);
@@ -2335,7 +2838,7 @@ bool Verify(const std::string &dir, bool for3DS, VerifyResult *result, std::stri
     if (!manifestPtr)
         defaultManifest = DefaultManifest();
 
-    fs::path root(dir);
+    fs::path root = PathUtil::PathFromUtf8(dir);
     std::error_code ec;
     fs::file_status st = fs::status(root, ec);
     if (ec || !fs::exists(st)) {
@@ -2369,57 +2872,82 @@ bool Verify(const std::string &dir, bool for3DS, VerifyResult *result, std::stri
 
     std::vector<std::thread> pool;
     pool.reserve(static_cast<size_t>(workers));
+    std::string spawnErr;
+    std::atomic<bool> localAbort(false);
     for (int w = 0; w < workers; w++) {
-        pool.emplace_back([&]() {
-            for (;;) {
-                if (IsCancelled(cancel))
-                    return;
-                size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= specs.size())
-                    return;
-                const CheckSpec &spec = specs[idx];
-                FileCheck fc;
-                fc.path = spec.path;
-                fc.wantMd5 = spec.wantMd5;
-                fc.wantSha256 = spec.wantSha256;
+        try {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    if (localAbort.load(std::memory_order_relaxed) || IsCancelled(cancel))
+                        return;
+                    size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= specs.size())
+                        return;
+                    const CheckSpec &spec = specs[idx];
+                    FileCheck fc;
+                    fc.path = spec.path;
+                    fc.wantMd5 = spec.wantMd5;
+                    fc.wantSha256 = spec.wantSha256;
 
-                fs::path resolved;
-                bool found = false;
-                std::string resolveErr;
-                if (!ResolveCaseInsensitive(root, spec.path, &resolved, &found, &resolveErr)) {
-                    fc.status = FileCheckStatus::Error;
-                    fc.error = resolveErr;
-                    checks[idx] = std::move(fc);
-                    continue;
-                }
-                if (!found) {
-                    fc.status = FileCheckStatus::Missing;
-                    checks[idx] = std::move(fc);
-                    continue;
-                }
+                    fs::path resolved;
+                    bool found = false;
+                    std::string resolveErr;
+                    if (!ResolveCaseInsensitive(root, spec.path, &resolved, &found, &resolveErr)) {
+                        fc.status = FileCheckStatus::Error;
+                        fc.error = resolveErr;
+                        checks[idx] = std::move(fc);
+                        continue;
+                    }
+                    if (!found) {
+                        fc.status = FileCheckStatus::Missing;
+                        checks[idx] = std::move(fc);
+                        continue;
+                    }
 
-                std::string gotMd5;
-                std::string gotSha;
-                std::string hashErr;
-                if (!HashFile(resolved.string(), !spec.wantSha256.empty(), &gotMd5, &gotSha, &hashErr,
-                              cancel)) {
-                    fc.status = FileCheckStatus::Error;
-                    fc.error = hashErr;
-                    checks[idx] = std::move(fc);
-                    continue;
-                }
-                fc.gotMd5 = gotMd5;
-                fc.gotSha256 = gotSha;
+                    std::string resolvedUtf8;
+                    if (!PathToStringNoThrow(resolved, &resolvedUtf8)) {
+                        fc.status = FileCheckStatus::Error;
+                        fc.error = "unrepresentable path for " + spec.path;
+                        checks[idx] = std::move(fc);
+                        continue;
+                    }
+                    std::string gotMd5;
+                    std::string gotSha;
+                    std::string hashErr;
+                    if (!HashFileInternal(resolvedUtf8, !spec.wantSha256.empty(), &gotMd5, &gotSha, &hashErr,
+                                          cancel, &localAbort)) {
+                        fc.status = FileCheckStatus::Error;
+                        fc.error = hashErr;
+                        checks[idx] = std::move(fc);
+                        continue;
+                    }
+                    fc.gotMd5 = gotMd5;
+                    fc.gotSha256 = gotSha;
 
-                bool ok = spec.isExe ? manifest.IsValid10ExeMD5(gotMd5)
-                                     : spec.pf->MatchesVerify(gotMd5, gotSha);
-                fc.status = ok ? FileCheckStatus::OK : FileCheckStatus::Mismatch;
-                checks[idx] = std::move(fc);
-            }
-        });
+                    bool ok = spec.isExe ? manifest.IsValid10ExeMD5(gotMd5)
+                                         : spec.pf->MatchesVerify(gotMd5, gotSha);
+                    fc.status = ok ? FileCheckStatus::OK : FileCheckStatus::Mismatch;
+                    checks[idx] = std::move(fc);
+                }
+            });
+        } catch (const std::exception &ex) {
+            spawnErr = std::string("failed to start verification worker thread: ") + ex.what();
+            localAbort.store(true, std::memory_order_relaxed);
+            break;
+        } catch (...) {
+            spawnErr = "failed to start verification worker thread";
+            localAbort.store(true, std::memory_order_relaxed);
+            break;
+        }
     }
-    for (auto &t : pool)
-        t.join();
+    for (auto &t : pool) {
+        if (t.joinable())
+            t.join();
+    }
+    if (!spawnErr.empty()) {
+        SetError(error, spawnErr);
+        return false;
+    }
 
     if (IsCancelled(cancel)) {
         SetError(error, "operation cancelled");

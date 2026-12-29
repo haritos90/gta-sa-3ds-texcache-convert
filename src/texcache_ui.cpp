@@ -1,4 +1,5 @@
 #include "texcache_ui.h"
+#include "utf8_path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,8 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <thread>
 #include <unordered_set>
@@ -21,7 +22,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <io.h>
 
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
@@ -76,6 +76,10 @@ constexpr size_t MAX_SCAN_ENTRIES = 512;
 
 std::atomic<bool> g_cancelRequested(false);
 std::atomic<int> g_cancelSignalCount(0);
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "g_cancelRequested must be lock-free for signal safety");
+static_assert(std::atomic<int>::is_always_lock_free,
+              "g_cancelSignalCount must be lock-free for signal safety");
 
 #ifndef _WIN32
 struct sigaction g_prevSigInt;
@@ -161,11 +165,8 @@ std::string JoinPath(const std::string &base, const std::string &child)
 
 std::string PathToStringNoThrow(const fs::path &p)
 {
-    try {
-        return p.string();
-    } catch (...) {
-        return std::string();
-    }
+    std::string out;
+    return PathUtil::PathToUtf8NoThrow(p, &out) ? out : std::string();
 }
 
 std::string DedupeKeyForPath(const std::string &path)
@@ -173,9 +174,11 @@ std::string DedupeKeyForPath(const std::string &path)
     std::string key;
     try {
         std::error_code ec;
-        fs::path p(path);
+        fs::path p = PathUtil::PathFromUtf8(path);
         fs::path resolved = fs::weakly_canonical(p, ec);
-        key = ec ? p.lexically_normal().string() : resolved.string();
+        key = ec ? PathToStringNoThrow(p.lexically_normal()) : PathToStringNoThrow(resolved);
+        if (key.empty())
+            key = path;
     } catch (...) {
         key = path;
     }
@@ -212,20 +215,23 @@ bool ReadLineFromStdin(std::string *out)
 
 std::string ReadSmallFile(const std::string &path, size_t maxBytes)
 {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open())
+    FILE *fp = PathUtil::OpenFileUtf8(path, "rb");
+    if (!fp)
         return std::string();
     std::string content;
     char buffer[4096];
-    while (in.good() && content.size() < maxBytes) {
+    while (content.size() < maxBytes) {
         size_t wanted = std::min(sizeof(buffer), maxBytes - content.size());
-        in.read(buffer, (std::streamsize)wanted);
-        std::streamsize got = in.gcount();
-        if (got <= 0)
+        size_t got = std::fread(buffer, 1, wanted, fp);
+        if (got == 0)
             break;
-        content.append(buffer, (size_t)got);
+        content.append(buffer, got);
+        if (got < wanted)
+            break;
     }
-    return content;
+    const bool failed = std::ferror(fp) != 0;
+    std::fclose(fp);
+    return failed ? std::string() : content;
 }
 
 bool IsAllDigits(const std::string &s)
@@ -288,10 +294,20 @@ bool IsDirectoryNoThrow(const fs::path &p)
     return fs::is_directory(p, ec) && !ec;
 }
 
+bool IsDirectoryNoThrow(const std::string &p)
+{
+    return !p.empty() && IsDirectoryNoThrow(PathUtil::PathFromUtf8(p));
+}
+
 bool IsRegularFileNoThrow(const fs::path &p)
 {
     std::error_code ec;
     return fs::is_regular_file(p, ec) && !ec;
+}
+
+bool IsRegularFileNoThrow(const std::string &p)
+{
+    return !p.empty() && IsRegularFileNoThrow(PathUtil::PathFromUtf8(p));
 }
 
 std::string SanitizeLabel(const std::string &raw)
@@ -343,33 +359,40 @@ BOOL WINAPI WindowsCtrlHandler(DWORD ctrlType)
 
 std::string ReadRegistryStringView(HKEY root, const char *subkey, const char *valueName, REGSAM viewFlag)
 {
+    std::wstring wideSubkey, wideValue;
+    if (!PathUtil::Utf8ToWide(subkey ? subkey : "", &wideSubkey) ||
+        !PathUtil::Utf8ToWide(valueName ? valueName : "", &wideValue)) {
+        return std::string();
+    }
     HKEY key = nullptr;
-    if (RegOpenKeyExA(root, subkey, 0, KEY_READ | viewFlag, &key) != ERROR_SUCCESS)
+    if (RegOpenKeyExW(root, wideSubkey.c_str(), 0, KEY_READ | viewFlag, &key) != ERROR_SUCCESS)
         return std::string();
     DWORD type = 0;
     DWORD bytes = 0;
-    LSTATUS status = RegQueryValueExA(key, valueName, nullptr, &type, nullptr, &bytes);
-    if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0 || bytes > 32768) {
+    LSTATUS status = RegQueryValueExW(key, wideValue.c_str(), nullptr, &type, nullptr, &bytes);
+    if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0 || bytes > 65536) {
         RegCloseKey(key);
         return std::string();
     }
-    std::string raw(bytes, '\0');
-    status = RegQueryValueExA(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&raw[0]), &bytes);
+    std::wstring raw((bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\0');
+    status = RegQueryValueExW(key, wideValue.c_str(), nullptr, &type, reinterpret_cast<LPBYTE>(&raw[0]), &bytes);
     RegCloseKey(key);
     if (status != ERROR_SUCCESS)
         return std::string();
-    if (bytes < raw.size())
-        raw.resize(bytes);
-    size_t nul = raw.find('\0');
-    if (nul != std::string::npos)
+    raw.resize(bytes / sizeof(wchar_t));
+    size_t nul = raw.find(L'\0');
+    if (nul != std::wstring::npos)
         raw.resize(nul);
     if (type == REG_EXPAND_SZ && !raw.empty()) {
-        char expanded[4096];
-        DWORD n = ExpandEnvironmentStringsA(raw.c_str(), expanded, (DWORD)sizeof(expanded));
-        if (n > 0 && n <= sizeof(expanded))
+        wchar_t expanded[4096];
+        DWORD n = ExpandEnvironmentStringsW(raw.c_str(), expanded, (DWORD)(sizeof(expanded) / sizeof(expanded[0])));
+        if (n > 0 && n <= (DWORD)(sizeof(expanded) / sizeof(expanded[0])))
             raw.assign(expanded);
     }
-    return CleanUserPath(raw);
+    std::string utf8;
+    if (!PathUtil::WideToUtf8(raw, &utf8))
+        return std::string();
+    return CleanUserPath(utf8);
 }
 
 std::vector<std::string> ReadRegistryStrings(HKEY root, const char *subkey, const char *valueName)
@@ -390,11 +413,19 @@ std::vector<std::string> ReadRegistryStrings(HKEY root, const char *subkey, cons
 
 std::string GetEnvString(const char *name)
 {
-    char buf[4096];
-    DWORD len = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
-    if (len == 0 || len >= sizeof(buf))
+    std::wstring wideName;
+    if (!name || !PathUtil::Utf8ToWide(name, &wideName))
         return std::string();
-    return std::string(buf, len);
+    DWORD needed = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
+    if (needed == 0 || needed > 32768)
+        return std::string();
+    std::wstring buf(needed, L'\0');
+    DWORD len = GetEnvironmentVariableW(wideName.c_str(), &buf[0], needed);
+    if (len == 0 || len >= needed)
+        return std::string();
+    buf.resize(len);
+    std::string utf8;
+    return PathUtil::WideToUtf8(buf, &utf8) ? utf8 : std::string();
 }
 
 #else
@@ -451,7 +482,7 @@ void ProbeDirectChildren(const std::string &parentDir, const std::string &source
 
     std::error_code ec;
     size_t count = 0;
-    for (fs::directory_iterator it(parentDir, fs::directory_options::skip_permission_denied, ec);
+    for (fs::directory_iterator it(PathUtil::PathFromUtf8(parentDir), fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::directory_iterator(); it.increment(ec)) {
         if (++count > MAX_SCAN_ENTRIES)
             break;
@@ -475,12 +506,12 @@ std::vector<std::string> PathComponentsForCompare(const std::string &rawPath)
     std::vector<std::string> parts;
     try {
         std::error_code ec;
-        fs::path p(rawPath);
+        fs::path p = PathUtil::PathFromUtf8(rawPath);
         fs::path norm = fs::weakly_canonical(p, ec);
         if (ec)
             norm = p.lexically_normal();
         for (const fs::path &part : norm) {
-            std::string s = part.string();
+            std::string s = PathToStringNoThrow(part);
             if (s.empty() || s == ".")
                 continue;
             if (s == "/" || s == "\\")
@@ -751,8 +782,10 @@ bool IsPathInsideOrEqual(const std::string &childPath, const std::string &parent
     if (childPath.empty() || parentDir.empty())
         return false;
     std::error_code ec;
-    if (fs::exists(childPath, ec) && !ec && fs::exists(parentDir, ec) && !ec) {
-        if (fs::equivalent(childPath, parentDir, ec) && !ec)
+    const fs::path childFs = PathUtil::PathFromUtf8(childPath);
+    const fs::path parentFs = PathUtil::PathFromUtf8(parentDir);
+    if (fs::exists(childFs, ec) && !ec && fs::exists(parentFs, ec) && !ec) {
+        if (fs::equivalent(childFs, parentFs, ec) && !ec)
             return true;
     }
     std::vector<std::string> childParts = PathComponentsForCompare(childPath);
@@ -785,14 +818,14 @@ std::vector<std::string> DiscoverSdCardRoots()
 #ifdef _WIN32
     ErrorModeGuard errorMode;
     DWORD mask = GetLogicalDrives();
-    for (char letter = 'C'; letter <= 'Z'; letter++) {
-        if ((mask & (1u << (letter - 'A'))) == 0)
+    for (wchar_t letter = L'C'; letter <= L'Z'; letter++) {
+        if ((mask & (1u << (letter - L'A'))) == 0)
             continue;
-        char root[4] = {letter, ':', '\\', '\0'};
-        if (GetDriveTypeA(root) != DRIVE_REMOVABLE)
+        wchar_t root[4] = {letter, L':', L'\\', L'\0'};
+        if (GetDriveTypeW(root) != DRIVE_REMOVABLE)
             continue;
-        char volName[MAX_PATH] = {0};
-        if (!GetVolumeInformationA(root, volName, (DWORD)sizeof(volName), nullptr, nullptr, nullptr, nullptr, 0))
+        wchar_t volName[MAX_PATH] = {0};
+        if (!GetVolumeInformationW(root, volName, (DWORD)MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0))
             continue;
         maybeAdd(fs::path(root));
     }
@@ -889,7 +922,8 @@ std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd,
             return;
         std::error_code ec;
         size_t count = 0;
-        for (fs::directory_iterator it(dirPath, fs::directory_options::skip_permission_denied, ec);
+        for (fs::directory_iterator it(PathUtil::PathFromUtf8(dirPath),
+                                       fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::directory_iterator(); it.increment(ec)) {
             if (isCancelled() || ++count > MAX_SCAN_ENTRIES)
                 break;
@@ -924,7 +958,7 @@ std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd,
         probeGame(cwd, "Current folder");
         probeIsoDir(cwd, "Current folder");
         probeIsoDir(JoinPath(cwd, "ps2"), "Subfolder");
-        fs::path cwdPath(cwd);
+        fs::path cwdPath = PathUtil::PathFromUtf8(cwd);
         fs::path parent = cwdPath.parent_path();
         if (!parent.empty() && parent != cwdPath) {
             std::string parentStr = PathToStringNoThrow(parent);
@@ -943,7 +977,7 @@ std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd,
     }
     for (const std::string &exe : ReadRegistryStrings(
              HKEY_LOCAL_MACHINE, "SOFTWARE\\Rockstar Games\\GTA San Andreas\\Installation", "ExePath")) {
-        std::string parentStr = PathToStringNoThrow(fs::path(exe).parent_path());
+        std::string parentStr = PathToStringNoThrow(PathUtil::PathFromUtf8(exe).parent_path());
         if (!parentStr.empty())
             probeGame(parentStr, "Windows Registry (Rockstar)");
     }
@@ -972,7 +1006,7 @@ std::vector<PathCandidate> DiscoverGameCandidates(const std::string &cwd,
     probeGame("C:\\gtasa", "Common folder");
     probeGame("C:\\GTA San Andreas", "Common folder");
     ProbeDirectChildren("C:\\Games", "C:\\Games", false, &visitedParents, probeGame);
-    if (GetDriveTypeA("D:\\") == DRIVE_FIXED) {
+    if (GetDriveTypeW(L"D:\\") == DRIVE_FIXED) {
         probeGame("D:\\gtasa-1.0", "Common folder");
         probeGame("D:\\gtasa", "Common folder");
         ProbeDirectChildren("D:\\Games", "D:\\Games", false, &visitedParents, probeGame);
@@ -1069,7 +1103,7 @@ std::vector<OutputCandidate> DiscoverOutputCandidates(const std::string &gameDir
     if (!resolvedGame.empty() &&
         (resolvedGame == "." || resolvedGame == ".." || IsDirectoryNoThrow(resolvedGame))) {
         std::error_code ec;
-        fs::path canon = fs::weakly_canonical(fs::path(resolvedGame), ec);
+        fs::path canon = fs::weakly_canonical(PathUtil::PathFromUtf8(resolvedGame), ec);
         std::string canonStr = ec ? std::string() : PathToStringNoThrow(canon);
         if (!canonStr.empty())
             resolvedGame = canonStr;
@@ -1132,7 +1166,7 @@ std::vector<OutputCandidate> DiscoverPs2OutputCandidates(const std::string &isoP
     std::string resolvedIso = CleanUserPath(isoPath);
     if (!resolvedIso.empty() && IsRegularFileNoThrow(resolvedIso)) {
         std::error_code ec;
-        fs::path canon = fs::weakly_canonical(fs::path(resolvedIso), ec);
+        fs::path canon = fs::weakly_canonical(PathUtil::PathFromUtf8(resolvedIso), ec);
         std::string canonStr = ec ? std::string() : PathToStringNoThrow(canon);
         if (!canonStr.empty())
             resolvedIso = canonStr;
@@ -1164,7 +1198,7 @@ std::vector<OutputCandidate> DiscoverPcSdOutputCandidates(const std::string &gam
     if (!resolvedGame.empty() &&
         (resolvedGame == "." || resolvedGame == ".." || IsDirectoryNoThrow(resolvedGame))) {
         std::error_code ec;
-        fs::path canon = fs::weakly_canonical(fs::path(resolvedGame), ec);
+        fs::path canon = fs::weakly_canonical(PathUtil::PathFromUtf8(resolvedGame), ec);
         std::string canonStr = ec ? std::string() : PathToStringNoThrow(canon);
         if (!canonStr.empty())
             resolvedGame = canonStr;
@@ -2192,8 +2226,13 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, WizardPlan *outPlan)
         std::string resolved = insp.normalizedPath.empty() ? chosen : insp.normalizedPath;
         PcDowngrade::EditionResult edRes;
         std::string edErr;
-        if (!PcDowngrade::DetectEdition(resolved, &edRes, &edErr, 0, nullptr, &console.CancelFlag()))
+        if (!PcDowngrade::DetectEdition(resolved, &edRes, &edErr, 0, nullptr, &console.CancelFlag())) {
+            if (console.IsCancelled())
+                return WizardStatus::Quit;
+            if (!edErr.empty())
+                PrintWarning(console, "PC edition detection failed: " + edErr);
             edRes.edition = PcDowngrade::EditionUnknown;
+        }
         if (console.IsCancelled())
             return WizardStatus::Quit;
         plan.detectedPcEdition = edRes.edition;
@@ -2220,8 +2259,11 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, WizardPlan *outPlan)
                         continue;
                     PcDowngrade::PatchSourceOptions pOpts;
                     pOpts.path = patchPath;
+                    pOpts.cancel = &console.CancelFlag();
                     std::string pErr;
                     if (!PcDowngrade::OpenPatchProvider(pOpts, &pErr)) {
+                        if (console.IsCancelled())
+                            return WizardStatus::Quit;
                         PrintError(console, pErr);
                         continue;
                     }
@@ -2348,14 +2390,15 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, WizardPlan *outPlan)
 
         if (plan.mode == WizardMode::Ps2Iso) {
             std::error_code stEc;
-            fs::file_status st = fs::status(fs::path(normOut), stEc);
+            const fs::path normOutFs = PathUtil::PathFromUtf8(normOut);
+            fs::file_status st = fs::status(normOutFs, stEc);
             if (!stEc && fs::exists(st)) {
                 if (!fs::is_directory(st)) {
                     PrintError(console, "Output path already exists and is not a folder: " + normOut);
                     continue;
                 }
                 std::error_code itEc;
-                fs::directory_iterator it(fs::path(normOut), itEc);
+                fs::directory_iterator it(normOutFs, itEc);
                 if (!itEc && it != fs::directory_iterator()) {
                     PrintError(console, "Output folder already exists and is not empty. Choose a new or empty folder.");
                     continue;
@@ -2437,7 +2480,7 @@ WizardStatus RunInteractiveWizard(ConsoleGuard &console, WizardPlan *outPlan)
             uint64_t existingSize = 0;
             if (existingCache) {
                 std::error_code sizeEc;
-                existingSize = fs::file_size(targetCacheFile, sizeEc);
+                existingSize = fs::file_size(PathUtil::PathFromUtf8(targetCacheFile), sizeEc);
                 if (sizeEc)
                     existingSize = 0;
             }

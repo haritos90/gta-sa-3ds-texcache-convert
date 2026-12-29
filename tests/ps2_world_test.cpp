@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -490,8 +491,14 @@ std::vector<PcTextureView> ParsePcTextures(const Bytes &data)
     CHECK(Ps2::ParseFile(data.data(), data.size(), Ps2::IsTextureContainer, &chunks));
     CHECK(!chunks.empty());
     std::vector<PcTextureView> out;
+    if (chunks.empty())
+        return out;
     for (const Ps2::Chunk *native : chunks[0].All(Ps2::RW_NATIVE_TEXTURE)) {
-        const Bytes &b = native->Child(Ps2::RW_STRUCT)->data;
+        const Ps2::Chunk *structChunk = native ? native->Child(Ps2::RW_STRUCT) : nullptr;
+        CHECK(structChunk != nullptr);
+        if (!structChunk || structChunk->data.size() < 88)
+            continue;
+        const Bytes &b = structChunk->data;
         PcTextureView view;
         view.platform = Get32(b, 0);
         view.filtering = Get32(b, 4);
@@ -513,10 +520,19 @@ std::vector<PcTextureView> ParsePcTextures(const Bytes &data)
         const size_t palSize = (view.raster & Ps2::RASTER_PALETTE_4)   ? 128
                                : (view.raster & Ps2::RASTER_PALETTE_8) ? 1024
                                                                        : 0;
+        CHECK(88 + palSize <= b.size());
+        if (88 + palSize > b.size())
+            continue;
         view.palette.assign(b.begin() + 88, b.begin() + 88 + palSize);
         size_t off = 88 + palSize;
         for (uint8_t i = 0; i < count; ++i) {
+            CHECK(off + 4 <= b.size());
+            if (off + 4 > b.size())
+                break;
             const uint32_t len = Get32(b, off);
+            CHECK(len <= b.size() - off - 4);
+            if (len > b.size() - off - 4)
+                break;
             view.levels.emplace_back(b.begin() + off + 4, b.begin() + off + 4 + len);
             off += 4 + len;
         }
@@ -745,14 +761,20 @@ struct PcGeometryView {
 
 PcGeometryView ParsePcGeometry(const Bytes &data)
 {
+    PcGeometryView view;
     std::vector<Ps2::Chunk> chunks;
     CHECK(Ps2::ParseFile(data.data(), data.size(), Ps2::IsModelContainer, &chunks));
     CHECK(!chunks.empty());
+    if (chunks.empty())
+        return view;
     const Ps2::Chunk &clump = chunks[0];
-    const Ps2::Chunk *geom = clump.Child(Ps2::RW_GEOMETRY_LIST)->Child(Ps2::RW_GEOMETRY);
-    const Bytes &body = geom->Child(Ps2::RW_STRUCT)->data;
-
-    PcGeometryView view;
+    const Ps2::Chunk *geomList = clump.Child(Ps2::RW_GEOMETRY_LIST);
+    const Ps2::Chunk *geom = geomList ? geomList->Child(Ps2::RW_GEOMETRY) : nullptr;
+    const Ps2::Chunk *geomStruct = geom ? geom->Child(Ps2::RW_STRUCT) : nullptr;
+    CHECK(geomStruct != nullptr && geomStruct->data.size() >= 16);
+    if (!geomStruct || geomStruct->data.size() < 16)
+        return view;
+    const Bytes &body = geomStruct->data;
     view.flags = Get32(body, 0);
     const uint32_t triCount = Get32(body, 4);
     const uint32_t vCount = Get32(body, 8);
@@ -1749,14 +1771,155 @@ void TestHardening(const std::filesystem::path &work)
         CHECK(!Ps2::ConvertArchive(cancelSrc.string(), 0, cancelOut.string(), cancelOpts, &cancelRes, &error));
         CHECK(cancelRes.cancelled);
     }
+
+    // ReadRange validates open state and range bounds before allocating, including 0-byte reads.
+    {
+        Ps2::DiscImage closedDisc;
+        Ps2::FileEntry dummy{"TEST.BIN", 0, 16};
+        Bytes out = {1, 2, 3};
+        std::string error;
+        CHECK(!closedDisc.ReadRange(dummy, 0, 0, &out, &error));
+        CHECK(out.empty());
+
+        const std::filesystem::path isoPath = work / "range_check.iso";
+        CHECK(WriteAllBytes(isoPath, BuildIso({{"TEST.BIN", ToBytes("0123456789ABCDEF")}})));
+        Ps2::DiscImage disc;
+        CHECK(disc.Open(isoPath.string(), &error));
+        Ps2::FileEntry entry;
+        CHECK(disc.Span("TEST.BIN", &entry, &error));
+
+        out = {9, 9};
+        CHECK(!disc.ReadRange(entry, entry.size + 1, 0, &out, &error));
+        CHECK(out.empty());
+        out = {9, 9};
+        CHECK(!disc.ReadRange(entry, 0, 0x80000000ull, &out, &error));
+        CHECK(out.empty());
+        out = {9, 9};
+        CHECK(disc.ReadRange(entry, entry.size, 0, &out, &error));
+        CHECK(out.empty());
+    }
+
+    // WalkDirectory rejects sector-boundary-straddling directory records and overlapping directory extents.
+    {
+        // 1. Directory record crossing a 2048-byte sector boundary.
+        Bytes iso = BuildRawRootIso({MakeDiscRecord(ToBytes("OK.BIN;1"), 18, 4, false)});
+        const size_t rootOff = 17 * SECTOR;
+        // Place a record header at byte 2030 of root sector declaring length 34 (2030 + 34 > 2048).
+        size_t pos = rootOff;
+        while (pos < rootOff + SECTOR && iso[pos] != 0)
+            pos += iso[pos];
+        while (pos < rootOff + 2030) {
+            // Fill gap with valid dummy "." records so WalkDirectory advances to offset 2030.
+            Bytes filler = MakeDiscRecord(Bytes{0}, 17, SECTOR, true);
+            if (pos + filler.size() > rootOff + 2030)
+                break;
+            std::memcpy(iso.data() + pos, filler.data(), filler.size());
+            pos += filler.size();
+        }
+        if (pos < rootOff + SECTOR) {
+            Bytes crossing = MakeDiscRecord(ToBytes("CROSSING_SECTOR_RECORD;1"), 18, 4, false);
+            // Adjust offset so crossing straddles 2048.
+            const size_t padLen = (rootOff + SECTOR - 10) - pos;
+            if (padLen >= 34 && padLen <= 254) {
+                iso[pos] = static_cast<uint8_t>(padLen);
+                iso[pos + 25] = 2;
+                iso[pos + 32] = 1;
+                iso[pos + 33] = 0;
+                const size_t crossPos = pos + padLen;
+                iso[crossPos] = static_cast<uint8_t>(crossing.size());
+                const std::filesystem::path crossPath = work / "cross_sector.iso";
+                CHECK(WriteAllBytes(crossPath, iso));
+                Ps2::DiscImage disc;
+                std::string error;
+                CHECK(!disc.Open(crossPath.string(), &error));
+            }
+        }
+
+        // 2. Overlapping directory extents: DIR_A occupies sectors 18..19 (4096 B), DIR_B starts at sector 19.
+        Bytes overlapIso = BuildRawRootIso(
+            {
+                MakeDiscRecord(ToBytes("DIRA"), 18, 2 * SECTOR, true),
+                MakeDiscRecord(ToBytes("DIRB"), 19, SECTOR, true),
+            },
+            3);
+        Bytes emptyDir = PackDirectorySectors({MakeDiscRecord(Bytes{0}, 18, 2 * SECTOR, true),
+                                               MakeDiscRecord(Bytes{1}, 17, SECTOR, true)});
+        std::memcpy(overlapIso.data() + 18 * SECTOR, emptyDir.data(), emptyDir.size());
+        std::memcpy(overlapIso.data() + 19 * SECTOR, emptyDir.data(), emptyDir.size());
+        const std::filesystem::path overlapPath = work / "overlap_dirs.iso";
+        CHECK(WriteAllBytes(overlapPath, overlapIso));
+        Ps2::DiscImage disc;
+        std::string error;
+        CHECK(!disc.Open(overlapPath.string(), &error));
+        CHECK(error.find("overlap") != std::string::npos || error.find("cycle") != std::string::npos);
+    }
+
+    // ArchiveWriter enforces reserved header capacity, rejects embedded NULs and huge counts, and unlinks on Abort.
+    {
+        std::string error;
+        Ps2::ArchiveWriter writer;
+        const std::filesystem::path abortPath = work / "aborted_writer.img";
+        CHECK(!writer.Open(abortPath.string(), 0xFFFFFFFFu, &error));
+        CHECK(writer.Open(abortPath.string(), 1, &error));
+        CHECK(!writer.SetExpectedCount(1000, &error));
+        std::string nulName = "ab.dff";
+        nulName[1] = '\0';
+        CHECK(!writer.Add(nulName, ToBytes("x"), &error));
+        CHECK(std::filesystem::exists(abortPath));
+        writer.Abort();
+        CHECK(!std::filesystem::exists(abortPath));
+    }
+
+    // BuildBlockOrder, ReadTexture, and ReadDictionary reject invalid/zero/oversized dimensions and bad chunk kinds.
+    {
+        std::vector<uint32_t> order = {1, 2, 3};
+        CHECK(!Ps2::BuildBlockOrder(0, 16, &order) && order.empty());
+        CHECK(!Ps2::BuildBlockOrder(16, 0, &order) && order.empty());
+        CHECK(!Ps2::BuildBlockOrder(0x10000u, 16, &order));
+        CHECK(!Ps2::BuildBlockOrder(65535u, 65535u, &order));
+
+        Bytes zeroTex = MakeDiscDictionary({MakeDiscTexture("z", 0, 16, 32, {{1, 1, Bytes(16, 0)}})});
+        Bytes out;
+        std::string error;
+        CHECK(!Ps2::ConvertDictionary(zeroTex.data(), zeroTex.size(), &out, nullptr, false, &error));
+
+        Bytes badBody = Concat({MakeChunk(Ps2::RW_STRING, Bytes(64, 0)), MakeChunk(Ps2::RW_STRUCT, Bytes(16, 0))});
+        Bytes ps2Hdr;
+        PutString(ps2Hdr, std::string("PS2\0", 4));
+        Put32(ps2Hdr, 0x1106);
+        Bytes badKindTex = MakeDiscDictionary({MakeChunk(
+            Ps2::RW_NATIVE_TEXTURE,
+            Concat({MakeChunk(Ps2::RW_STRUCT, ps2Hdr), MakeChunk(Ps2::RW_STRING, ToBytes("bad")),
+                    MakeChunk(Ps2::RW_STRING, Bytes(4, 0)), MakeChunk(Ps2::RW_STRUCT, badBody),
+                    MakeChunk(Ps2::RW_EXTENSION, {})}))});
+        CHECK(!Ps2::ConvertDictionary(badKindTex.data(), badKindTex.size(), &out, nullptr, false, &error));
+    }
+
+    // DMA REF address * 16 exceeding 32-bit range is rejected without uint32 wraparound.
+    {
+        Bytes wrapMesh;
+        // Tag 3 (REF), count 1, address 0x10000000 (0x10000000 * 16 wraps uint32 to 0).
+        Put32(wrapMesh, (3u << 28) | 1u);
+        Put32(wrapMesh, 0x10000000u);
+        Put32(wrapMesh, 0);
+        Put32(wrapMesh, 0);
+        Bytes badModel = MakeDiscModel(MakeDiscGeometry({wrapMesh}, Ps2::GEOM_FLAG_TEXTURED));
+        Bytes out;
+        std::string error;
+        CHECK(!Ps2::ConvertModel(badModel.data(), badModel.size(), &out, nullptr, &error));
+    }
 }
 
 }  // namespace
 
 int main()
 {
+    std::random_device rd;
+    const uint64_t nonce =
+        (static_cast<uint64_t>(rd()) << 32) ^
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::filesystem::path work =
-        std::filesystem::temp_directory_path() / "gtasa_ps2_world_test";
+        std::filesystem::temp_directory_path() / ("gtasa_ps2_world_test_" + std::to_string(nonce));
     std::error_code ec;
     std::filesystem::remove_all(work, ec);
     std::filesystem::create_directories(work, ec);

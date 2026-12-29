@@ -58,7 +58,7 @@ target_include_directories(gtasa_texcache_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(gtasa_texcache_host
   PUBLIC gtasa_texcache gtasa_ps2 gtasa_pc_downgrade Threads::Threads)
 if(WIN32)
-  target_link_libraries(gtasa_texcache_host PUBLIC advapi32)
+  target_link_libraries(gtasa_texcache_host PUBLIC advapi32 shell32)
 endif()
 
 add_executable(texcache-convert src/texcache_main.cpp)

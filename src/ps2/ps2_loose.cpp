@@ -36,6 +36,9 @@ static constexpr uint64_t kRegisterTransferSize = 0x52u;
 static constexpr uint32_t kOpaqueAlpha = 128u;
 static constexpr uint32_t kGrassSlices = 4u;
 static constexpr unsigned kMaxChunkDepth = 64u;
+static constexpr uint32_t kMaxTextureDim = 0xFFFFu;
+static constexpr uint64_t kMaxSwizzlePixels = 16u * 1024u * 1024u;
+static constexpr size_t kMaxMipLevels = 255u;
 
 const char kLoadsCsDisc[] = "MODELS/TXD/LOADSCS.TXD";
 const char kLoadsUkDisc[] = "MODELS/TXD/LOADSUK.TXD";
@@ -447,6 +450,8 @@ struct DecodedTexture {
 
 std::string ReadCString(const uint8_t *data, size_t size)
 {
+    if (data == nullptr || size == 0)
+        return std::string();
     const uint8_t *nul = static_cast<const uint8_t *>(std::memchr(data, 0, size));
     size_t len = (nul == nullptr) ? size : static_cast<size_t>(nul - data);
     return std::string(reinterpret_cast<const char *>(data), len);
@@ -528,9 +533,13 @@ bool UnswizzlePs2Level(const uint8_t *upload,
                        std::vector<uint8_t> *out,
                        std::string *err)
 {
+    if (width == 0 || height == 0 || width > kMaxTextureDim || height > kMaxTextureDim) {
+        SetError(err, "invalid texture level dimensions");
+        return false;
+    }
     if (depth == 32) {
         const size_t maxPixels = uploadSize / 4u;
-        if (width == 0 || height == 0 || width > maxPixels || height > maxPixels / width) {
+        if (width > maxPixels || height > maxPixels / width) {
             SetError(err, "a 32-bit picture is too short");
             return false;
         }
@@ -540,9 +549,21 @@ bool UnswizzlePs2Level(const uint8_t *upload,
         return true;
     }
 
-    size_t fullWidth = static_cast<size_t>(across) * 2u;
-    size_t fullHeight = static_cast<size_t>(down) * 2u;
-    size_t fullPixels = fullWidth * fullHeight;
+    const uint64_t fullWidth64 = static_cast<uint64_t>(across) * 2u;
+    const uint64_t fullHeight64 = static_cast<uint64_t>(down) * 2u;
+    if (fullWidth64 == 0 || fullHeight64 == 0 || fullWidth64 > kMaxTextureDim ||
+        fullHeight64 > kMaxTextureDim) {
+        SetError(err, "invalid palettised upload dimensions");
+        return false;
+    }
+    const uint64_t fullPixels64 = fullWidth64 * fullHeight64;
+    if (fullPixels64 > kMaxSwizzlePixels) {
+        SetError(err, "uploaded texture dimensions exceed safety limit");
+        return false;
+    }
+    const size_t fullWidth = static_cast<size_t>(fullWidth64);
+    const size_t fullHeight = static_cast<size_t>(fullHeight64);
+    const size_t fullPixels = static_cast<size_t>(fullPixels64);
 
     std::vector<uint8_t> split;
     const uint8_t *indices = upload;
@@ -566,29 +587,30 @@ bool UnswizzlePs2Level(const uint8_t *upload,
     static const int kRowShift[4] = {0, 1, -1, 0};
 
     std::vector<uint8_t> rows(fullPixels);
-    for (size_t y = 0; y < fullHeight; y++) {
-        size_t odd = y & 1u;
-        int rowOut = static_cast<int>(y) + kRowShift[y & 3u];
-        if (rowOut < 0 || static_cast<size_t>(rowOut) >= fullHeight) {
+    for (uint64_t y = 0; y < fullHeight64; y++) {
+        const uint64_t odd = y & 1u;
+        const int64_t rowOut = static_cast<int64_t>(y) + kRowShift[y & 3u];
+        if (rowOut < 0 || static_cast<uint64_t>(rowOut) >= fullHeight64) {
             SetError(err, "PS2 block unswizzle target row out of bounds");
             return false;
         }
-        for (size_t x = 0; x < fullWidth; x++) {
-            size_t column = x / 4u;
-            int shift = ((y / 4u) & 1u) ? ((column & 1u) ? -4 : 4) : 0;
-            int colOut = static_cast<int>(x) + shift;
-            if (colOut < 0 || static_cast<size_t>(colOut) >= fullWidth) {
+        for (uint64_t x = 0; x < fullWidth64; x++) {
+            const uint64_t column = x / 4u;
+            const int64_t shift = ((y / 4u) & 1u) ? ((column & 1u) ? -4 : 4) : 0;
+            const int64_t colOut = static_cast<int64_t>(x) + shift;
+            if (colOut < 0 || static_cast<uint64_t>(colOut) >= fullWidth64) {
                 SetError(err, "PS2 block unswizzle target column out of bounds");
                 return false;
             }
-            size_t target = static_cast<size_t>(rowOut) * fullWidth + static_cast<size_t>(colOut);
-            size_t src = static_cast<size_t>(kInside[(column & 3u) + 4u * odd]) + ((x * 4u) & 15u) +
-                         (x / 16u) * 32u + (y - odd) * fullWidth;
-            if (src >= fullPixels) {
+            const uint64_t target =
+                static_cast<uint64_t>(rowOut) * fullWidth64 + static_cast<uint64_t>(colOut);
+            const uint64_t src = static_cast<uint64_t>(kInside[(column & 3u) + 4u * odd]) +
+                                 ((x * 4u) & 15u) + (x / 16u) * 32u + (y - odd) * fullWidth64;
+            if (target >= fullPixels64 || src >= fullPixels64) {
                 SetError(err, "PS2 block unswizzle source offset out of bounds");
                 return false;
             }
-            rows[target] = indices[src];
+            rows[static_cast<size_t>(target)] = indices[static_cast<size_t>(src)];
         }
     }
 
@@ -613,8 +635,8 @@ bool DecodePs2Texture(const uint8_t *fileData,
         if (child.kind != kRwExtension)
             parts.push_back(&child);
     }
-    if (parts.size() != 4 || parts[0]->dataSize < 8 ||
-        std::memcmp(fileData + parts[0]->dataOffset, "PS2\0", 4) != 0) {
+    if (parts.size() != 4 || parts[0]->kind != kRwStruct || parts[3]->kind != kRwStruct ||
+        parts[0]->dataSize < 8 || std::memcmp(fileData + parts[0]->dataOffset, "PS2\0", 4) != 0) {
         SetError(err, "the texture is not in PlayStation 2 native form");
         return false;
     }
@@ -628,7 +650,8 @@ bool DecodePs2Texture(const uint8_t *fileData,
                      err)) {
         return false;
     }
-    if (bodyParts.size() != 2 || bodyParts[0].dataSize < 56) {
+    if (bodyParts.size() != 2 || bodyParts[0].kind != kRwStruct || bodyParts[1].kind != kRwStruct ||
+        bodyParts[0].dataSize < 56) {
         SetError(err, "PlayStation 2 texture body lacks header or pixel data");
         return false;
     }
@@ -640,6 +663,11 @@ bool DecodePs2Texture(const uint8_t *fileData,
     uint32_t raster = ReadLe32(head + 12);
     uint32_t texelBytes = ReadLe32(head + 48);
     uint32_t paletteBytes = ReadLe32(head + 52);
+
+    if (width == 0 || height == 0 || width > kMaxTextureDim || height > kMaxTextureDim) {
+        SetError(err, "invalid PlayStation 2 texture dimensions");
+        return false;
+    }
 
     const uint8_t *pixels = fileData + bodyParts[1].dataOffset;
     size_t pixelSize = bodyParts[1].dataSize;
@@ -657,6 +685,11 @@ bool DecodePs2Texture(const uint8_t *fileData,
     std::string strictErr;
     size_t offset = 0;
     while (offset < texelLimit) {
+        if (levels.size() >= kMaxMipLevels) {
+            strictOk = false;
+            strictErr = "texture exceeds maximum mipmap level count";
+            break;
+        }
         Ps2Upload upload;
         if (!ReadPs2Upload(pixels, texelLimit, offset, &upload, &strictErr)) {
             strictOk = false;
@@ -754,6 +787,10 @@ bool ReadLooseDictionary(const uint8_t *data,
     for (const RwChunk &child : chunks[0].children) {
         if (child.kind != kRwNativeTexture)
             continue;
+        if (items->size() >= 0xFFFFu) {
+            SetError(err, "texture dictionary holds too many textures");
+            return false;
+        }
         DecodedTexture tex;
         if (!DecodePs2Texture(data, child, true, &tex, err))
             return false;
@@ -809,10 +846,12 @@ std::vector<uint8_t> EncodeD3d9Texture(const DecodedTexture &tex, bool plain32, 
     if (plain32 || !tex.hasPalette) {
         outDepth = 32;
         if (plain32) {
-            if (!tex.hasPalette)
-                outLevels.push_back(ConvertRgbaToBgra(tex.levels[0]));
-            else
-                outLevels.push_back(ExpandIndexedToBgra(tex.palette, tex.levels[0]));
+            if (!tex.levels.empty()) {
+                if (!tex.hasPalette)
+                    outLevels.push_back(ConvertRgbaToBgra(tex.levels[0]));
+                else
+                    outLevels.push_back(ExpandIndexedToBgra(tex.palette, tex.levels[0]));
+            }
         } else {
             outLevels.reserve(tex.levels.size());
             for (const std::vector<uint8_t> &lvl : tex.levels)
@@ -954,9 +993,9 @@ bool PostProcessD3d9Txd(std::vector<uint8_t> &txdBytes,
         std::string name = ReadCString(head + 8, 32);
         auto it = lowerRenames.find(ToLowerAscii(name));
         if (it != lowerRenames.end()) {
-            name = it->second;
+            size_t copyLen = std::min<size_t>(it->second.size(), 31);
+            name = it->second.substr(0, copyLen);
             std::memset(head + 8, 0, 32);
-            size_t copyLen = std::min<size_t>(name.size(), 31);
             std::memcpy(head + 8, name.data(), copyLen);
             if (report != nullptr)
                 report->texturesRenamed++;
@@ -1467,9 +1506,10 @@ bool ConvertLooseTxdBytes(const uint8_t *data,
     }
     out->clear();
 
+    std::string callbackErr;
+    bool callbackFailed = false;
     if (options.convertTxd) {
         std::vector<uint8_t> converted;
-        std::string callbackErr;
         if (options.convertTxd(data, size, options.plain32, &converted, &callbackErr)) {
             LooseTxdReport localReport;
             if (!PostProcessD3d9Txd(converted, options.renames, options.requiredNames, &localReport, err))
@@ -1479,12 +1519,23 @@ bool ConvertLooseTxdBytes(const uint8_t *data,
                 *report = localReport;
             return true;
         }
+        callbackFailed = true;
     }
 
     std::vector<DecodedTexture> items;
     uint32_t version = 0;
-    if (!ReadLooseDictionary(data, size, &items, &version, err))
+    std::string fallbackErr;
+    if (!ReadLooseDictionary(data, size, &items, &version, &fallbackErr)) {
+        if (callbackFailed && !callbackErr.empty() && !fallbackErr.empty() &&
+            callbackErr != fallbackErr) {
+            SetError(err, callbackErr + "; fallback failed: " + fallbackErr);
+        } else if (!fallbackErr.empty()) {
+            SetError(err, fallbackErr);
+        } else {
+            SetError(err, callbackErr);
+        }
         return false;
+    }
 
     LooseTxdReport localReport;
     if (!options.renames.empty()) {
@@ -1494,7 +1545,7 @@ bool ConvertLooseTxdBytes(const uint8_t *data,
         for (DecodedTexture &item : items) {
             auto it = lowerRenames.find(ToLowerAscii(item.name));
             if (it != lowerRenames.end()) {
-                item.name = it->second;
+                item.name = it->second.substr(0, std::min<size_t>(it->second.size(), 31));
                 localReport.texturesRenamed++;
             }
         }
@@ -1751,8 +1802,15 @@ bool ExecuteLoosePlan(const std::vector<std::string> &discPaths,
             localResult.failures.push_back(LooseRunFailure{job.outputPath, jobErr});
             continue;
         }
+        std::string writeErr;
         if (!writeOutputFile(job.outputPath, outputBytes.empty() ? nullptr : outputBytes.data(), outputBytes.size(),
-                             err)) {
+                             &writeErr)) {
+            if (writeErr.empty())
+                writeErr = "failed writing " + job.outputPath;
+            localResult.failures.push_back(LooseRunFailure{job.outputPath, writeErr});
+            SetError(err, writeErr);
+            if (result != nullptr)
+                *result = std::move(localResult);
             return false;
         }
         LooseRunRow row;
@@ -1765,6 +1823,14 @@ bool ExecuteLoosePlan(const std::vector<std::string> &discPaths,
     }
 
     bool allSucceeded = localResult.failures.empty();
+    if (!allSucceeded) {
+        std::string summary = "failed converting " + localResult.failures.front().outputPath + ": " +
+                              localResult.failures.front().reason;
+        if (localResult.failures.size() > 1) {
+            summary += " (+" + std::to_string(localResult.failures.size() - 1) + " more)";
+        }
+        SetError(err, summary);
+    }
     if (result != nullptr)
         *result = std::move(localResult);
     return allSucceeded;

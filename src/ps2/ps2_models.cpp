@@ -5,12 +5,13 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -41,7 +42,7 @@ constexpr int SLOT_WEIGHT = 4;
 
 constexpr uint16_t SKIP_TRIANGLE = 0x8000;
 constexpr size_t ARCHIVE_WINDOW = 256;
-constexpr unsigned MAX_WORKER_THREADS = 256;
+constexpr unsigned MAX_WORKER_THREADS = 64;
 constexpr unsigned MAX_CHUNK_DEPTH = 64;
 
 void SetError(std::string *error, const std::string &message)
@@ -179,7 +180,7 @@ struct SlotRef {
     bool present = false;
     uint8_t kind = 0;
     uint16_t number = 0;
-    size_t offset = 0;
+    uint64_t offset = 0;
 };
 
 struct Batch {
@@ -190,6 +191,7 @@ struct Batch {
 bool ValidateBatch(size_t dataSize, uint16_t count,
                    const std::array<SlotRef, 16> &slots, Batch *out, std::string *error)
 {
+    const uint64_t dataSize64 = static_cast<uint64_t>(dataSize);
     for (int slot = 0; slot < 16; ++slot) {
         if (!slots[slot].present)
             continue;
@@ -204,7 +206,7 @@ bool ValidateBatch(size_t dataSize, uint16_t count,
         }
         const uint64_t stride = static_cast<uint64_t>(parts) * compBytes;
         const uint64_t needed = static_cast<uint64_t>(count) * stride;
-        if (slots[slot].offset > dataSize || needed > dataSize - slots[slot].offset) {
+        if (slots[slot].offset > dataSize64 || needed > dataSize64 - slots[slot].offset) {
             SetError(error, "vertex data lies outside the mesh");
             return false;
         }
@@ -280,7 +282,7 @@ bool ParseMeshBatches(const uint8_t *data, size_t dataSize, std::vector<Batch> *
                 SetError(error, "data reference without an unpack command");
                 return false;
             }
-            slots[lastSlot].offset = static_cast<size_t>(address) * 16;
+            slots[lastSlot].offset = static_cast<uint64_t>(address) * 16u;
             position += 16;
         } else if (kind == 1 || kind == 6 || kind == 7) {
             const uint64_t bodyBytes = static_cast<uint64_t>(quads) * 16;
@@ -901,6 +903,15 @@ bool ConvertGeometry(Chunk &geometry, uint32_t pipeline, Report *report, std::st
     size_t totalTriangles = 0;
     size_t totalStripIndices = 0;
     for (const Strip &strip : strips) {
+        if (strip.Indices().size() > std::numeric_limits<uint32_t>::max()) {
+            SetError(error, "geometry strip index count exceeds 32-bit range");
+            return false;
+        }
+        if (strip.Triangles().size() > std::numeric_limits<uint32_t>::max() - totalTriangles ||
+            strip.Indices().size() > std::numeric_limits<uint32_t>::max() - totalStripIndices) {
+            SetError(error, "geometry triangle or strip count exceeds 32-bit range");
+            return false;
+        }
         totalTriangles += strip.Triangles().size();
         totalStripIndices += strip.Indices().size();
     }
@@ -1125,6 +1136,13 @@ void ConvertAtomic(Chunk &atomic, bool skinned, bool reflective)
     extension->children = std::move(children);
 }
 
+unsigned char ToLowerAsciiChar(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return static_cast<unsigned char>(c + ('a' - 'A'));
+    return c;
+}
+
 bool EndsWithIgnoreCase(const std::string &value, const char *suffix)
 {
     const size_t suffixLen = std::strlen(suffix);
@@ -1134,7 +1152,7 @@ bool EndsWithIgnoreCase(const std::string &value, const char *suffix)
     for (size_t i = 0; i < suffixLen; ++i) {
         const unsigned char a = static_cast<unsigned char>(value[start + i]);
         const unsigned char b = static_cast<unsigned char>(suffix[i]);
-        if (std::tolower(a) != std::tolower(b))
+        if (ToLowerAsciiChar(a) != ToLowerAsciiChar(b))
             return false;
     }
     return true;
@@ -1222,6 +1240,29 @@ bool ParseChunksDepth(const uint8_t *data, size_t offset, size_t end,
         }
         offset += size;
     }
+    return true;
+}
+
+bool CheckChunkSize32(const Chunk &chunk, uint64_t *payloadOut)
+{
+    if (!chunk.isContainer) {
+        if (chunk.data.size() > std::numeric_limits<uint32_t>::max())
+            return false;
+        *payloadOut = static_cast<uint64_t>(chunk.data.size());
+        return true;
+    }
+    uint64_t total = 0;
+    for (const Chunk &child : chunk.children) {
+        uint64_t childPayload = 0;
+        if (!CheckChunkSize32(child, &childPayload))
+            return false;
+        if (childPayload > std::numeric_limits<uint32_t>::max() - 12u ||
+            12u + childPayload > std::numeric_limits<uint32_t>::max() - total) {
+            return false;
+        }
+        total += 12u + childPayload;
+    }
+    *payloadOut = total;
     return true;
 }
 
@@ -1469,11 +1510,23 @@ bool ConvertModel(const uint8_t *data, size_t size, std::vector<uint8_t> *out, R
     if (report)
         report->Add("models converted");
 
-    size_t totalBytes = 0;
-    for (const Chunk &chunk : chunks)
-        totalBytes += 12 + chunk.PayloadSize();
+    uint64_t totalBytes64 = 0;
+    for (const Chunk &chunk : chunks) {
+        uint64_t payload64 = 0;
+        if (!CheckChunkSize32(chunk, &payload64) ||
+            payload64 > std::numeric_limits<uint64_t>::max() - 12u ||
+            12u + payload64 > std::numeric_limits<uint64_t>::max() - totalBytes64) {
+            SetError(error, "converted model exceeds 32-bit RenderWare chunk size");
+            return false;
+        }
+        totalBytes64 += 12u + payload64;
+    }
+    if (totalBytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        SetError(error, "converted model exceeds addressable memory");
+        return false;
+    }
     out->clear();
-    out->reserve(totalBytes);
+    out->reserve(static_cast<size_t>(totalBytes64));
     for (const Chunk &chunk : chunks)
         chunk.PackInto(*out);
     return true;
@@ -1532,7 +1585,7 @@ bool ConvertArchive(const std::string &imagePath, uint64_t archiveOffset,
         std::condition_variable cvWriter;
         uint32_t nextClaim = 0;
         uint32_t nextWrite = 0;
-        unsigned activeWorkers = threads;
+        unsigned activeWorkers = 0;
         bool fatalAbort = false;
         std::string fatalError;
 
@@ -1599,8 +1652,54 @@ bool ConvertArchive(const std::string &imagePath, uint64_t archiveOffset,
 
         std::vector<std::thread> pool;
         pool.reserve(threads);
-        for (unsigned t = 0; t < threads; ++t)
-            pool.emplace_back(workerFn);
+        bool spawnFailed = false;
+        std::string spawnError;
+        for (unsigned t = 0; t < threads; ++t) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ++activeWorkers;
+            }
+            try {
+                pool.emplace_back(workerFn);
+            } catch (const std::exception &ex) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    --activeWorkers;
+                    if (!fatalAbort) {
+                        fatalAbort = true;
+                        fatalError = std::string("failed to start archive worker thread: ") + ex.what();
+                    }
+                    spawnError = fatalError;
+                }
+                spawnFailed = true;
+                cvWorker.notify_all();
+                cvWriter.notify_all();
+                break;
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    --activeWorkers;
+                    if (!fatalAbort) {
+                        fatalAbort = true;
+                        fatalError = "failed to start archive worker thread";
+                    }
+                    spawnError = fatalError;
+                }
+                spawnFailed = true;
+                cvWorker.notify_all();
+                cvWriter.notify_all();
+                break;
+            }
+        }
+        if (spawnFailed) {
+            for (std::thread &worker : pool) {
+                if (worker.joinable())
+                    worker.join();
+            }
+            writer.Abort();
+            SetError(error, spawnError);
+            return false;
+        }
 
         bool writeOk = true;
         std::string writeError;
@@ -1676,7 +1775,10 @@ bool ConvertArchive(const std::string &imagePath, uint64_t archiveOffset,
     }
 
     const uint32_t written = writer.WrittenCount();
-    writer.SetExpectedCount(written);
+    if (!writer.SetExpectedCount(written, error)) {
+        writer.Abort();
+        return false;
+    }
     if (!writer.Close(error))
         return false;
 

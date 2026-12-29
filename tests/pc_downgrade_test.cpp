@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -299,8 +301,12 @@ public:
     {
         static std::atomic<int> counter(0);
         int id = counter.fetch_add(1);
+        std::random_device rd;
+        const uint64_t nonce =
+            (static_cast<uint64_t>(rd()) << 32) ^
+            static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
         path_ = fs::temp_directory_path() /
-                ("gtasa_pc_downgrade_test_" + tag + "_" + std::to_string(id));
+                ("gtasa_pc_downgrade_test_" + tag + "_" + std::to_string(nonce) + "_" + std::to_string(id));
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);
@@ -1676,6 +1682,202 @@ void TestJojoDiffSeekAndReadBounds()
     CHECK(reader.Read(out, std::numeric_limits<size_t>::max(), &got, &err));
     CHECK(got == data.size());
     CHECK(std::memcmp(out, data.data(), data.size()) == 0);
+
+#ifndef _WIN32
+    // FileRandomReader rejects directories cleanly on POSIX.
+    TempDir dirTmp("jojo_dir");
+    JojoDiff::FileRandomReader dirReader;
+    CHECK(!dirReader.Open(dirTmp.Path().string(), &err));
+#endif
+}
+
+void TestHardeningAndSymlinkProtection()
+{
+    std::printf("  [TEST] Symlink protection, ZIP caps/ZIP64, cancel, and Edition20/101 verify...\n");
+    SyntheticFixture fix = MakeSyntheticFixture();
+    TempDir tmp("hardening");
+    std::string err;
+
+    // 1. ZipReader move OpenMemory, maxOutputBytes cap, cancel flag, and ZIP64 locator checks.
+    {
+        Bytes big(4096, 'A');
+        Bytes z = BuildZip({
+            {"big.bin", big, ZipReader::METHOD_DEFLATE, false, false, false, {}, false, 0, false, 0, 0},
+        });
+        ZipReader::Archive a;
+        Bytes zCopy = z;
+        CHECK(a.OpenMemory(std::move(zCopy), &err));
+        Bytes out;
+        CHECK(!a.ReadEntry(0u, &out, &err, 1024u));
+        CHECK(out.empty());
+
+        std::atomic<bool> cancel{true};
+        CHECK(!a.ReadEntry(0u, &out, &err, 0u, &cancel));
+        CHECK(err.find("cancelled") != std::string::npos);
+
+        CHECK(a.ReadEntry(0u, &out, &err, 4096u));
+        CHECK(out == big);
+
+        // InflateRaw maxOutputBytes cap.
+        Bytes deflated = DeflateFixedEncode(big);
+        CHECK(!ZipReader::InflateRaw(deflated.data(), deflated.size(), &out, &err, 512u));
+        CHECK(out.empty());
+        CHECK(ZipReader::InflateRaw(deflated.data(), deflated.size(), &out, &err, 4096u));
+        CHECK(out == big);
+
+        // Corrupted ZIP64 locator (totalDisks != 1) is rejected.
+        Bytes z64 = BuildZip({
+            {"z64.bin", ToBytes("zip64-payload"), ZipReader::METHOD_STORE, false, true, false, {}, false, 0, false, 0,
+             0},
+        });
+        const uint8_t locSig[4] = {0x50u, 0x4Bu, 0x06u, 0x07u};
+        auto locIt = std::search(z64.begin(), z64.end(), locSig, locSig + 4);
+        CHECK(locIt != z64.end());
+        if (locIt != z64.end() && static_cast<size_t>(z64.end() - locIt) >= 20u) {
+            size_t locPos = static_cast<size_t>(locIt - z64.begin());
+            z64[locPos + 16] = 2u;  // totalDisks = 2 (multi-disk unsupported).
+            ZipReader::Archive bad64;
+            CHECK(!bad64.OpenMemory(z64.data(), z64.size(), &err));
+        }
+
+        // OpenPatch rejects drive letters and embedded NULs.
+        Bytes pZip = BuildPatchArchiveZip(fix, "patches/", false);
+        auto prov = PcDowngrade::OpenMemoryZipPatchProvider(pZip.data(), pZip.size(), &err);
+        CHECK(prov != nullptr);
+        if (prov) {
+            CHECK(prov->OpenPatch("C:/windows/system.ini", &err) == nullptr);
+            std::string nulQuery = "data/script/main.scm";
+            nulQuery[4] = '\0';
+            CHECK(prov->OpenPatch(nulQuery, &err) == nullptr);
+        }
+    }
+
+    // 2. OpenPatchProvider honors cancel flag.
+    {
+        Bytes z = BuildPatchArchiveZip(fix, "patches/", false);
+        WriteFile(tmp.Path(), "cancel_patches.zip", z);
+        std::atomic<bool> cancel{true};
+        PcDowngrade::PatchSourceOptions pOpts;
+        pOpts.path = (tmp.Path() / "cancel_patches.zip").string();
+        pOpts.expectedSha256 = PcDowngrade::Sha256Hex(z.data(), z.size());
+        pOpts.cancel = &cancel;
+        auto prov = PcDowngrade::OpenPatchProvider(pOpts, &err);
+        CHECK(prov == nullptr);
+        CHECK(err.find("cancelled") != std::string::npos);
+    }
+
+    // 3. Edition20 and Edition101 verify unpatched copied manifest files against PC 1.0 digests.
+    {
+        Bytes v2Zip = BuildPatchArchiveZip(fix, "patches/", false, true);
+        auto v2Provider = PcDowngrade::OpenMemoryZipPatchProvider(v2Zip.data(), v2Zip.size(), &err);
+        CHECK(v2Provider != nullptr);
+
+        fs::path srcDir = tmp.Path() / "v2_corrupt_src";
+        fs::path outDir = tmp.Path() / "v2_corrupt_out";
+        WriteFile(srcDir, "gta_sa.exe", fix.exe20);
+        WriteFile(srcDir, "audio/CONFIG/TrakLkup.dat", ToBytes("CORRUPTED-TRAKLKUP"));
+        WriteFile(srcDir, "data/script/main.scm", fix.srcData["data/script/main.scm"]);
+        WriteFile(srcDir, "models/gta3.img", fix.srcData["models/gta3.img"]);
+
+        PcDowngrade::Options opts;
+        opts.sourceDir = srcDir.string();
+        opts.outputDir = outDir.string();
+        opts.jobs = 2;
+        opts.provider = v2Provider.get();
+        opts.manifest = &fix.manifest;
+        PcDowngrade::Result res;
+        CHECK(!PcDowngrade::Run(opts, &res, &err));
+        CHECK(!fs::exists(outDir / "audio" / "CONFIG" / "TrakLkup.dat"));
+
+        fs::path src101 = tmp.Path() / "v101_corrupt_src";
+        fs::path out101 = tmp.Path() / "v101_corrupt_out";
+        WriteFile(src101, "gta_sa.exe", fix.exe101);
+        WriteFile(src101, "audio/CONFIG/TrakLkup.dat", fix.altTrakLkup);
+        WriteFile(src101, "data/script/main.scm", ToBytes("CORRUPTED-101-SCM"));
+        WriteFile(src101, "models/gta3.img", fix.targetData["models/gta3.img"]);
+
+        PcDowngrade::Options opts101;
+        opts101.sourceDir = src101.string();
+        opts101.outputDir = out101.string();
+        opts101.for3DS = true;
+        opts101.jobs = 2;
+        opts101.manifest = &fix.manifest;
+        CHECK(!PcDowngrade::Run(opts101, &res, &err));
+        CHECK(!fs::exists(out101 / "data" / "script" / "main.scm"));
+    }
+
+#ifndef _WIN32
+    // 4. Symlink output subdirectory, target file, .tmp file, and dangling symlink are refused without touching source.
+    {
+        fs::path srcDir = tmp.Path() / "sym_src";
+        WriteFile(srcDir, "gta_sa.exe", fix.exe10EU);
+        WriteFile(srcDir, "audio/CONFIG/TrakLkup.dat", fix.altTrakLkup);
+        WriteFile(srcDir, "data/script/main.scm", fix.targetData["data/script/main.scm"]);
+        WriteFile(srcDir, "models/gta3.img", fix.targetData["models/gta3.img"]);
+        WriteFile(srcDir, "stream.ini", ToBytes("memory 13500"));
+        const auto beforeSrc = SnapshotDir(srcDir);
+
+        // 4a. Dangling symlink at outputDir rejected by ValidateDirs.
+        fs::path dangling = tmp.Path() / "dangling_out";
+        std::error_code symEc;
+        fs::create_symlink(tmp.Path() / "does_not_exist_target", dangling, symEc);
+        if (!symEc) {
+            CHECK(!PcDowngrade::ValidateDirs(srcDir.string(), dangling.string(), &err));
+        }
+
+        // 4b. Symlink subdirectory inside existing outputDir pointing back into srcDir is refused.
+        fs::path outSubSym = tmp.Path() / "out_sub_sym";
+        fs::create_directories(outSubSym);
+        fs::create_directory_symlink(srcDir / "data", outSubSym / "data", symEc);
+        if (!symEc) {
+            PcDowngrade::Options opts;
+            opts.sourceDir = srcDir.string();
+            opts.outputDir = outSubSym.string();
+            opts.for3DS = true;
+            opts.jobs = 2;
+            opts.manifest = &fix.manifest;
+            PcDowngrade::Result res;
+            CHECK(!PcDowngrade::Run(opts, &res, &err));
+            CHECK(SnapshotDir(srcDir) == beforeSrc);
+        }
+
+        // 4c. Symlink target file inside existing outputDir is refused without overwriting victim.
+        fs::path victim = tmp.Path() / "victim.txt";
+        WriteFile(tmp.Path(), "victim.txt", ToBytes("VICTIM-UNTOUCHED"));
+        fs::path outFileSym = tmp.Path() / "out_file_sym";
+        fs::create_directories(outFileSym);
+        fs::create_symlink(victim, outFileSym / "stream.ini", symEc);
+        if (!symEc) {
+            PcDowngrade::Options opts;
+            opts.sourceDir = srcDir.string();
+            opts.outputDir = outFileSym.string();
+            opts.for3DS = true;
+            opts.jobs = 2;
+            opts.manifest = &fix.manifest;
+            PcDowngrade::Result res;
+            CHECK(!PcDowngrade::Run(opts, &res, &err));
+            CHECK(ReadFile(victim) == ToBytes("VICTIM-UNTOUCHED"));
+            CHECK(SnapshotDir(srcDir) == beforeSrc);
+        }
+
+        // 4d. Symlink .tmp file inside existing outputDir is refused without overwriting victim.
+        fs::path outTmpSym = tmp.Path() / "out_tmp_sym";
+        fs::create_directories(outTmpSym);
+        fs::create_symlink(victim, outTmpSym / "stream.ini.tmp", symEc);
+        if (!symEc) {
+            PcDowngrade::Options opts;
+            opts.sourceDir = srcDir.string();
+            opts.outputDir = outTmpSym.string();
+            opts.for3DS = true;
+            opts.jobs = 2;
+            opts.manifest = &fix.manifest;
+            PcDowngrade::Result res;
+            CHECK(!PcDowngrade::Run(opts, &res, &err));
+            CHECK(ReadFile(victim) == ToBytes("VICTIM-UNTOUCHED"));
+            CHECK(SnapshotDir(srcDir) == beforeSrc);
+        }
+    }
+#endif
 }
 
 }  // namespace
@@ -1691,6 +1893,7 @@ int main()
     TestEditionDetection();
     TestValidateDirsAndProviders();
     TestEndToEndNonDestructiveDowngrade();
+    TestHardeningAndSymlinkProtection();
 
     if (gFailures == 0) {
         std::printf("ALL pc_downgrade TESTS PASSED (0 failures)\n");

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1066,7 +1068,11 @@ void TestEndToEndSyntheticConvertAudio()
     const std::vector<int16_t> emptyCands;
 
     namespace fs = std::filesystem;
-    const fs::path tmpRoot = fs::temp_directory_path() / "gtasa_ps2_audio_test_work";
+    std::random_device rd;
+    const uint64_t nonce =
+        (static_cast<uint64_t>(rd()) << 32) ^
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path tmpRoot = fs::temp_directory_path() / ("gtasa_ps2_audio_test_" + std::to_string(nonce));
     std::error_code ec;
     fs::remove_all(tmpRoot, ec);
     fs::create_directories(tmpRoot, ec);
@@ -1173,6 +1179,12 @@ void TestAudioHardening()
         CHECK(Ps2Audio::ParsePackNames(goodEntry.data(), goodEntry.size(), Ps2Audio::STRM_PAK_ENTRY_BYTES, &parsed,
                                        &err));
         CHECK(parsed.size() == 1 && parsed[0] == "TEST_1-A");
+
+        // Reject case-insensitive duplicate pack names.
+        Bytes dupPaks(Ps2Audio::PAK_FILE_ENTRY_BYTES * 2, 0);
+        std::memcpy(dupPaks.data(), "GENRL", 5);
+        std::memcpy(dupPaks.data() + Ps2Audio::PAK_FILE_ENTRY_BYTES, "genrl", 5);
+        CHECK(!Ps2Audio::ParsePackNames(dupPaks.data(), dupPaks.size(), Ps2Audio::PAK_FILE_ENTRY_BYTES, &parsed, &err));
     }
 
     // ConvertStreamTrack rejects uint32 overflows, invalid sample rates, and truncated payloads before resizing.
@@ -1199,12 +1211,18 @@ void TestAudioHardening()
                                             tinyPayload.size(), &outTrack, &outPayloadBytes, &err));
         CHECK(outTrack.empty());
 
-        // Sample rate above 48000 Hz or equal to 0 is rejected.
+        // Sample rate above 48000 Hz, below 8000 Hz, or equal to 0 is rejected; 0 frames is rejected.
         Bytes hdrBadRate = MakeTrackHeader({}, {{64u, 48001u, 0}}, 1);
         CHECK(!Ps2Audio::ConvertStreamTrack(hdrBadRate.data(), hdrBadRate.size(), tinyPayload.data(),
                                             tinyPayload.size(), &outTrack, &outPayloadBytes, &err));
+        Bytes hdrLowRate = MakeTrackHeader({}, {{64u, 4000u, 0}}, 1);
+        CHECK(!Ps2Audio::ConvertStreamTrack(hdrLowRate.data(), hdrLowRate.size(), tinyPayload.data(),
+                                            tinyPayload.size(), &outTrack, &outPayloadBytes, &err));
         Bytes hdrZeroRate = MakeTrackHeader({}, {{64u, 0u, 0}}, 1);
         CHECK(!Ps2Audio::ConvertStreamTrack(hdrZeroRate.data(), hdrZeroRate.size(), tinyPayload.data(),
+                                            tinyPayload.size(), &outTrack, &outPayloadBytes, &err));
+        Bytes hdrZeroFrames = MakeTrackHeader({}, {{8u, 24000u, 0}}, 1);
+        CHECK(!Ps2Audio::ConvertStreamTrack(hdrZeroFrames.data(), hdrZeroFrames.size(), tinyPayload.data(),
                                             tinyPayload.size(), &outTrack, &outPayloadBytes, &err));
 
         // Large valid-range length with tiny payload fails before allocating outTrack.
@@ -1268,6 +1286,113 @@ void TestAudioHardening()
         CHECK(!Ps2Audio::RebuildGenrlPack(
             memDisc, "AUDIO/SFX/GENRL01.PAK", badBanks, 1,
             [](const uint8_t *, size_t, std::string *) { return true; }, &updated, &newSizes, &err));
+    }
+
+    // Speech structural validator checks pair sentinels, all 5 columns, pain caps, and raw/translated ID <= 360.
+    {
+        Ps2Audio::Ps2AudioConfig base;
+        base.scriptNullBank = 159;
+        base.scannerBankBase = 357;
+        base.genSpeechLookup.assign(Ps2Audio::GEN_SPEECH_ROWS * Ps2Audio::GEN_SPEECH_VOICES * 2, 0xFF);
+        base.plyRows = 4;
+        base.plySpeechLookup.assign(4 * Ps2Audio::PLY_SPEECH_VOICES * 2, -1);
+        base.gfdRows = 4;
+        base.gfdSpeechLookup.assign(4 * Ps2Audio::GFD_SPEECH_VOICES * 2, -1);
+        base.ctxRows = 1;
+        base.speechContextLookup = {{0, -1, -1, -1, -1, -1, 7000, 0}};
+
+        Bytes blob;
+        CHECK(Ps2Audio::SerializePs2AudioDat(base, &blob, &err));
+
+        // Half-sentinel (-1, 0) in plySpeechLookup rejected.
+        auto badPly = base;
+        badPly.plySpeechLookup[0] = -1;
+        badPly.plySpeechLookup[1] = 0;
+        CHECK(!Ps2Audio::SerializePs2AudioDat(badPly, &blob, &err));
+
+        // Out-of-range EMG (>= 34) and GNG (>= 112) columns rejected.
+        auto badEmg = base;
+        badEmg.speechContextLookup = {{0, -1, 34, -1, -1, -1, 7000, 0}};
+        CHECK(!Ps2Audio::SerializePs2AudioDat(badEmg, &blob, &err));
+
+        auto badGng = base;
+        badGng.speechContextLookup = {{0, -1, -1, -1, 112, -1, 7000, 0}};
+        CHECK(!Ps2Audio::SerializePs2AudioDat(badGng, &blob, &err));
+
+        // Pain row (translated ID 340..358) with column >= 22 rejected.
+        auto badPain = base;
+        badPain.speechContextLookup = {{340, 22, -1, -1, -1, -1, 7000, 0}};
+        CHECK(!Ps2Audio::SerializePs2AudioDat(badPain, &blob, &err));
+
+        // Raw context ID > 360 rejected.
+        auto badId = base;
+        badId.speechContextLookup = {{361, -1, -1, -1, -1, -1, 7000, 0}};
+        CHECK(!Ps2Audio::SerializePs2AudioDat(badId, &blob, &err));
+    }
+
+    // ConvertBankSlotData rejects > 60 output slots and SRAM uint32 overflow.
+    {
+        Bytes tooManySlots;
+        AppendU16(tooManySlots, 62);
+        tooManySlots.insert(tooManySlots.end(), 62u * Ps2Audio::BANK_SLOT_BYTES, 0);
+        Bytes out;
+        CHECK(!Ps2Audio::ConvertBankSlotData(tooManySlots.data(), tooManySlots.size(), {}, &out, &err));
+
+        Bytes overflowSlots;
+        AppendU16(overflowSlots, 3);
+        for (int i = 0; i < 3; ++i) {
+            Bytes slot(Ps2Audio::BANK_SLOT_BYTES, 0);
+            WriteU32(slot.data() + 4, 0x90000000u);
+            overflowSlots.insert(overflowSlots.end(), slot.begin(), slot.end());
+        }
+        CHECK(!Ps2Audio::ConvertBankSlotData(overflowSlots.data(), overflowSlots.size(), {}, &out, &err));
+    }
+
+    // DeriveRemovedContextIds enforces uniqueness, ignores repeatMs, and validates fallback alignment.
+    {
+        std::vector<Ps2Audio::SpeechContextRow> pcDup = {
+            {0, -1, -1, -1, -1, -1, 7000, 0},
+            {0, -1, -1, -1, -1, -1, 7000, 0},
+        };
+        std::vector<Ps2Audio::SpeechContextRow> ps2One = {{0, -1, -1, -1, -1, -1, 7000, 0}};
+        std::vector<int16_t> removed;
+        CHECK(!Ps2Audio::DeriveRemovedContextIds(pcDup, ps2One, &removed, nullptr, &err));
+
+        // Differing repeatMs (column 6) still aligns cleanly in fallback mode.
+        std::vector<Ps2Audio::SpeechContextRow> pcRep = {
+            {0, 1, -1, -1, -1, -1, 7000, 0},
+            {1, 2, -1, -1, -1, -1, 2500, 0},
+            {2, 3, -1, -1, -1, -1, 9000, 0},
+        };
+        std::vector<Ps2Audio::SpeechContextRow> ps2Rep = {
+            {0, 1, -1, -1, -1, -1, 1000, 0},
+            {1, 3, -1, -1, -1, -1, 1000, 0},
+        };
+        CHECK(Ps2Audio::DeriveRemovedContextIds(pcRep, ps2Rep, &removed, nullptr, &err));
+        CHECK(removed.size() == 1 && removed[0] == 1);
+
+        // Structurally incompatible fallback is rejected.
+        std::vector<Ps2Audio::SpeechContextRow> ps2Mismatch = {
+            {0, 99, -1, -1, -1, -1, 7000, 0},
+            {1, 88, -1, -1, -1, -1, 7000, 0},
+        };
+        CHECK(!Ps2Audio::DeriveRemovedContextIds(pcRep, ps2Mismatch, &removed, nullptr, &err));
+    }
+
+    // ParseSystemCnfBootFile uses strict key matching and ExtractPs2AudioMetadata honors cancellation.
+    {
+        std::string boot;
+        const std::string badCnf = "FOOBOOT2 = cdrom0:\\SLUS_209.46;1\r\n";
+        CHECK(!Ps2Audio::ParseSystemCnfBootFile(reinterpret_cast<const uint8_t *>(badCnf.data()), badCnf.size(), &boot,
+                                                &err));
+
+        MemoryDiscReader emptyDisc;
+        std::atomic<bool> cancel{true};
+        Ps2Audio::AudioMetadata meta;
+        CHECK(!Ps2Audio::ExtractPs2AudioMetadata(emptyDisc, &meta,
+                                                 Ps2Audio::PS2A_FLAG_SFX_ADPCM | Ps2Audio::PS2A_FLAG_STREAMS_ADPCM,
+                                                 nullptr, nullptr, nullptr, &err, &cancel));
+        CHECK(err.find("cancelled") != std::string::npos);
     }
 }
 

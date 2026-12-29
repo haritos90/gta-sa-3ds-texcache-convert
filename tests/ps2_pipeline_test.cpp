@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <utility>
@@ -160,8 +162,13 @@ public:
     explicit TempDir(const std::string &tag)
     {
         static std::atomic<int> counter(0);
+        std::random_device rd;
+        const uint64_t nonce =
+            (static_cast<uint64_t>(rd()) << 32) ^
+            static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
         path_ = fs::temp_directory_path() /
-                ("gtasa_ps2_pipeline_test_" + tag + "_" + std::to_string(counter.fetch_add(1)));
+                ("gtasa_ps2_pipeline_test_" + tag + "_" + std::to_string(nonce) + "_" +
+                 std::to_string(counter.fetch_add(1)));
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);
@@ -631,12 +638,16 @@ void BuildSyntheticElfAndOverlay(Bytes *elfOut, Bytes *overlayOut, uint32_t *min
     std::vector<Ps2Audio::SpeechContextRow> ps2Ctx;
     int16_t maxPly = 0;
     int16_t maxGfd = 0;
-    int16_t nextId = 0;
     for (const auto &row : pcCtx) {
         if (muffledSet.count(row[0]))
             continue;
         Ps2Audio::SpeechContextRow r = row;
-        r[0] = nextId++;
+        int16_t shift = 0;
+        for (int16_t rem : muffled) {
+            if (rem < row[0])
+                ++shift;
+        }
+        r[0] = static_cast<int16_t>(row[0] - shift);
         if (r[3] > maxPly)
             maxPly = r[3];
         if (r[5] > maxGfd)
@@ -1274,6 +1285,48 @@ void TestCliSmoke(const std::string &cliBin, const fs::path &workDir, const fs::
                     "pc10-patches", &out, &err);
         CHECK(exitCode(rc) == 2);
         CHECK(err.find("--patches") != std::string::npos);
+
+        // Empty space-separated values and incompatible option combinations return exit code 2.
+        rc = RunCli(cliBin, {"--patches", "", pcStub.string(), dummyOut.string()}, logs, "empty-patches", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin, {"--only", "", pcStub.string(), dummyOut.string()}, logs, "empty-only", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin, {"--interactive", "--only", "models/gta3.img"}, logs, "interactive-only", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin, {"--interactive", "--prepare-sd"}, logs, "interactive-prepsd", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin, {"--verify", "--verbose", pcStub.string(), (dummyOut / "textures.cache").string()}, logs,
+                    "verify-verbose", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin, {"--plan", "--no-progress", pcStub.string(), dummyOut.string()}, logs, "plan-noprogress",
+                    &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin, {"--plan", "--verbose", pcStub.string(), dummyOut.string()}, logs, "plan-verbose", &out,
+                    &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin,
+                    {"--dump", "--verbose", pcStub.string(), dummyOut.string(), "models/gta3.img", "a.txd",
+                     dummyOut.string()},
+                    logs, "dump-verbose", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        rc = RunCli(cliBin,
+                    {"--dump", "--no-progress", pcStub.string(), dummyOut.string(), "models/gta3.img", "a.txd",
+                     dummyOut.string()},
+                    logs, "dump-noprogress", &out, &err);
+        CHECK(exitCode(rc) == 2);
+
+        // Trailing textures.cache output path is rejected on --prepare-sd.
+        rc = RunCli(cliBin, {"--prepare-sd", pcStub.string(), (dummyOut / "textures.cache").string()}, logs,
+                    "prepsd-cachefile", &out, &err);
+        CHECK(exitCode(rc) == 2);
     }
 }
 
@@ -1312,14 +1365,18 @@ void TestRealDiscFixedHashes(const fs::path &workDir)
         std::vector<std::string> entries;
         std::error_code ec;
         for (fs::recursive_directory_iterator it(outDir, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_regular_file(ec))
+            std::error_code fileEc;
+            if (!it->is_regular_file(fileEc) || fileEc)
                 continue;
-            const std::string rel = fs::relative(it->path(), outDir, ec).generic_string();
+            std::error_code relEc;
+            const std::string rel = fs::relative(it->path(), outDir, relEc).generic_string();
+            CHECK(!relEc);
             std::string fileSha;
             std::string hashErr;
             CHECK(PcDowngrade::HashFile(it->path().string(), true, nullptr, &fileSha, &hashErr));
             entries.push_back(rel + ":" + fileSha);
         }
+        CHECK(!ec);
         std::sort(entries.begin(), entries.end());
         CHECK(entries.size() == fixtures[i].fileCount);
 

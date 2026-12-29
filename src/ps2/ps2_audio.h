@@ -362,7 +362,8 @@ bool ExtractPs2AudioMetadata(const DiscReader &disc, AudioMetadata *out,
                              const std::vector<SpeechContextRow> *pcSpeechContextRows = nullptr,
                              const std::vector<int16_t> *pcRemovedContextCandidates = nullptr,
                              const std::map<std::string, uint32_t> *pcCutsceneMap = nullptr,
-                             std::string *error = nullptr);
+                             std::string *error = nullptr,
+                             const std::atomic<bool> *cancel = nullptr);
 
 bool ConvertAudio(const DiscReader &disc, const Options &options, Summary *summary = nullptr,
                   std::string *error = nullptr);

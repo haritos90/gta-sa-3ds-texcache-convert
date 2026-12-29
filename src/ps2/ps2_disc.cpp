@@ -1,26 +1,23 @@
 #ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
 #endif
 #endif
 
 #include "ps2_disc.h"
+#include "utf8_path.h"
 
 #include <algorithm>
-#include <cctype>
+#include <cerrno>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <utility>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
+#ifndef _WIN32
 #include <sys/types.h>
 #endif
 
@@ -29,6 +26,9 @@ namespace Ps2 {
 namespace {
 
 constexpr unsigned MAX_DIRECTORY_DEPTH = 64;
+constexpr uint64_t MAX_SINGLE_DIR_BYTES = 16u * 1024u * 1024u;
+constexpr uint64_t MAX_TOTAL_DIR_BYTES = 64u * 1024u * 1024u;
+constexpr uint32_t MAX_ARCHIVE_ENTRIES = 1000000u;
 constexpr size_t IO_CHUNK_BYTES = 1u << 20;
 constexpr char IMG_MAGIC[4] = {'V', 'E', 'R', '2'};
 
@@ -113,28 +113,6 @@ std::string JoinStrings(const std::vector<std::string> &items, const char *sep)
     return out;
 }
 
-#ifdef _WIN32
-FILE *OpenFileWindows(const std::string &path, const wchar_t *wmode, const char *amode)
-{
-    FILE *file = std::fopen(path.c_str(), amode);
-    if (file)
-        return file;
-    if (amode && amode[0] == 'r' && !path.empty() &&
-        path.size() <= static_cast<size_t>(std::numeric_limits<int>::max())) {
-        const int wideLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(),
-                                                static_cast<int>(path.size()), nullptr, 0);
-        if (wideLen > 0) {
-            std::wstring wide(static_cast<size_t>(wideLen), L'\0');
-            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(),
-                                    static_cast<int>(path.size()), &wide[0], wideLen) > 0) {
-                return _wfopen(wide.c_str(), wmode);
-            }
-        }
-    }
-    return nullptr;
-}
-#endif
-
 bool IsSafePackNameChar(unsigned char c)
 {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
@@ -151,6 +129,7 @@ bool ParseAudioPackNames(const std::vector<uint8_t> &rawBytes, size_t recordSize
                             std::to_string(rawBytes.size()));
         return false;
     }
+    std::set<std::string> seen;
     for (size_t offset = 0; offset < rawBytes.size(); offset += recordSize) {
         const size_t limit = std::min<size_t>(9, rawBytes.size() - offset);
         size_t len = 0;
@@ -173,6 +152,11 @@ bool ParseAudioPackNames(const std::vector<uint8_t> &rawBytes, size_t recordSize
                 return false;
             }
         }
+        if (!seen.insert(rawName).second) {
+            SetError(error, "incomplete disc image: duplicate pack name '" + rawName + "' in " +
+                                label);
+            return false;
+        }
         names->push_back(std::move(rawName));
     }
     return true;
@@ -182,20 +166,12 @@ bool ParseAudioPackNames(const std::vector<uint8_t> &rawBytes, size_t recordSize
 
 FILE *OpenFileRead(const std::string &path)
 {
-#ifdef _WIN32
-    return OpenFileWindows(path, L"rb", "rb");
-#else
-    return std::fopen(path.c_str(), "rb");
-#endif
+    return PathUtil::OpenFileUtf8(path, "rb");
 }
 
 FILE *OpenFileWrite(const std::string &path)
 {
-#ifdef _WIN32
-    return OpenFileWindows(path, L"wb", "wb");
-#else
-    return std::fopen(path.c_str(), "wb");
-#endif
+    return PathUtil::OpenFileUtf8(path, "wb");
 }
 
 bool SeekFile64(FILE *file, uint64_t offset, int origin)
@@ -495,6 +471,7 @@ void DiscImage::Close()
         std::fclose(file_);
         file_ = nullptr;
     }
+    path_.clear();
     size_ = 0;
     volumeSize_ = 0;
     files_.clear();
@@ -530,8 +507,9 @@ bool DiscImage::Open(const std::string &path, std::string *error)
     const uint32_t rootSector = ReadU32LE(volume + 156 + 2);
     const uint32_t rootSize = ReadU32LE(volume + 156 + 10);
 
-    std::set<uint32_t> visitedSectors;
-    if (!WalkDirectory(rootSector, rootSize, "", 0, &visitedSectors, error)) {
+    std::map<uint64_t, uint64_t> visitedExtents;
+    uint64_t cumulativeBytes = 0;
+    if (!WalkDirectory(rootSector, rootSize, "", 0, &visitedExtents, &cumulativeBytes, error)) {
         Close();
         return false;
     }
@@ -539,23 +517,46 @@ bool DiscImage::Open(const std::string &path, std::string *error)
 }
 
 bool DiscImage::WalkDirectory(uint32_t sector, uint32_t size, const std::string &prefix,
-                              unsigned depth, std::set<uint32_t> *visitedSectors,
-                              std::string *error)
+                              unsigned depth, std::map<uint64_t, uint64_t> *visitedExtents,
+                              uint64_t *cumulativeBytes, std::string *error)
 {
     const std::string label = prefix.empty() ? "/" : prefix.substr(0, prefix.size() - 1);
     if (depth > MAX_DIRECTORY_DEPTH) {
         SetError(error, "directory nesting too deep at " + label);
         return false;
     }
-    if (size > 0 && !visitedSectors->insert(sector).second) {
-        SetError(error, "directory cycle or duplicate extent at " + label);
+    if (size > MAX_SINGLE_DIR_BYTES) {
+        SetError(error, "directory extent exceeds maximum size at " + label);
         return false;
+    }
+    if (size > MAX_TOTAL_DIR_BYTES || *cumulativeBytes > MAX_TOTAL_DIR_BYTES - size) {
+        SetError(error, "cumulative directory extents exceed maximum size at " + label);
+        return false;
+    }
+    if (size > 0) {
+        const uint64_t firstSector = sector;
+        const uint64_t sectorCount = (static_cast<uint64_t>(size) + DISC_SECTOR - 1u) / DISC_SECTOR;
+        const uint64_t endSector = firstSector + sectorCount;
+        auto next = visitedExtents->lower_bound(firstSector);
+        if (next != visitedExtents->end() && next->first < endSector) {
+            SetError(error, "directory cycle or overlapping extent at " + label);
+            return false;
+        }
+        if (next != visitedExtents->begin()) {
+            auto prev = std::prev(next);
+            if (prev->second > firstSector) {
+                SetError(error, "directory cycle or overlapping extent at " + label);
+                return false;
+            }
+        }
+        (*visitedExtents)[firstSector] = endSector;
+        *cumulativeBytes += size;
     }
     const uint64_t startOffset = static_cast<uint64_t>(sector) * DISC_SECTOR;
     if (startOffset > size_ || size > size_ - startOffset) {
-        SetError(error, "image is truncated: directory " + label + " requires " +
-                            std::to_string(startOffset + size) + " bytes, image is " +
-                            std::to_string(size_) + " bytes");
+        SetError(error, "image is truncated: directory " + label + " (offset " +
+                            std::to_string(startOffset) + ", size " + std::to_string(size) +
+                            ") exceeds image size " + std::to_string(size_) + " bytes");
         return false;
     }
     std::vector<uint8_t> data(size);
@@ -572,7 +573,8 @@ bool DiscImage::WalkDirectory(uint32_t sector, uint32_t size, const std::string 
             offset = (offset / DISC_SECTOR + 1) * DISC_SECTOR;
             continue;
         }
-        if (length < 34 || offset + length > data.size()) {
+        const size_t sectorRemaining = DISC_SECTOR - (offset % DISC_SECTOR);
+        if (length < 34 || length > sectorRemaining || length > data.size() - offset) {
             SetError(error, "malformed directory record in " + label);
             return false;
         }
@@ -619,8 +621,10 @@ bool DiscImage::WalkDirectory(uint32_t sector, uint32_t size, const std::string 
             std::string entryPath = prefix + component;
 
             if (flags & DIRECTORY_FLAG) {
-                if (!WalkDirectory(start, bytes, entryPath + "/", depth + 1, visitedSectors, error))
+                if (!WalkDirectory(start, bytes, entryPath + "/", depth + 1, visitedExtents,
+                                   cumulativeBytes, error)) {
                     return false;
+                }
             } else {
                 FileEntry entry;
                 entry.path = entryPath;
@@ -669,13 +673,17 @@ bool DiscImage::ReadRange(const FileEntry &entry, uint64_t offset, uint64_t size
         return false;
     }
     if (entry.offset > size_ || entry.size > size_ - entry.offset) {
-        SetError(error, "image is truncated: " + entry.path + " requires " +
-                            std::to_string(entry.offset + entry.size) + " bytes, image is " +
-                            std::to_string(size_) + " bytes");
+        SetError(error, "image is truncated: " + entry.path + " (offset " +
+                            std::to_string(entry.offset) + ", size " + std::to_string(entry.size) +
+                            ") exceeds image size " + std::to_string(size_) + " bytes");
         return false;
     }
     if (size == 0)
         return true;
+    if (!dst) {
+        SetError(error, "output buffer is null");
+        return false;
+    }
     const uint64_t absOffset = entry.offset + offset;
     std::lock_guard<std::mutex> lock(ioMutex_);
     if (!SeekFile64(file_, absOffset, SEEK_SET) || !ReadExact(file_, dst, size)) {
@@ -692,14 +700,38 @@ bool DiscImage::ReadRange(const FileEntry &entry, uint64_t offset, uint64_t size
         SetError(error, "output buffer is null");
         return false;
     }
+    if (!file_) {
+        out->clear();
+        SetError(error, "disc image is not open");
+        return false;
+    }
+    if (offset > entry.size || size > entry.size - offset) {
+        out->clear();
+        SetError(error, "read range out of bounds for " + entry.path);
+        return false;
+    }
+    if (entry.offset > size_ || entry.size > size_ - entry.offset) {
+        out->clear();
+        SetError(error, "image is truncated: " + entry.path + " (offset " +
+                            std::to_string(entry.offset) + ", size " + std::to_string(entry.size) +
+                            ") exceeds image size " + std::to_string(size_) + " bytes");
+        return false;
+    }
     if (size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        out->clear();
         SetError(error, "read size exceeds addressable memory for " + entry.path);
         return false;
     }
-    out->resize(static_cast<size_t>(size));
-    if (size == 0)
+    if (size == 0) {
+        out->clear();
         return true;
-    return ReadRange(entry, offset, size, out->data(), error);
+    }
+    out->resize(static_cast<size_t>(size));
+    if (!ReadRange(entry, offset, size, out->data(), error)) {
+        out->clear();
+        return false;
+    }
+    return true;
 }
 
 bool DiscImage::ReadFile(const FileEntry &entry, std::vector<uint8_t> *out,
@@ -725,9 +757,9 @@ bool DiscImage::CopyFileTo(const FileEntry &entry, const std::string &destPath,
         return false;
     }
     if (entry.offset > size_ || entry.size > size_ - entry.offset) {
-        SetError(error, "image is truncated: " + entry.path + " requires " +
-                            std::to_string(entry.offset + entry.size) + " bytes, image is " +
-                            std::to_string(size_) + " bytes");
+        SetError(error, "image is truncated: " + entry.path + " (offset " +
+                            std::to_string(entry.offset) + ", size " + std::to_string(entry.size) +
+                            ") exceeds image size " + std::to_string(size_) + " bytes");
         return false;
     }
     FILE *out = OpenFileWrite(destPath);
@@ -741,16 +773,19 @@ bool DiscImage::CopyFileTo(const FileEntry &entry, const std::string &destPath,
         const uint64_t chunk = std::min<uint64_t>(IO_CHUNK_BYTES, entry.size - offset);
         if (!ReadRange(entry, offset, chunk, buffer.data(), error)) {
             std::fclose(out);
+            PathUtil::RemoveFileUtf8(destPath);
             return false;
         }
         if (!WriteExact(out, buffer.data(), chunk)) {
             std::fclose(out);
+            PathUtil::RemoveFileUtf8(destPath);
             SetError(error, "failed writing output file " + destPath);
             return false;
         }
         offset += chunk;
     }
     if (std::fclose(out) != 0) {
+        PathUtil::RemoveFileUtf8(destPath);
         SetError(error, "failed closing output file " + destPath);
         return false;
     }
@@ -822,10 +857,10 @@ bool ValidateDisc(const DiscImage &disc, DiscInfo *info,
     for (const auto &kv : disc.Files()) {
         const FileEntry &entry = kv.second;
         if (entry.offset > disc.FileSize() || entry.size > disc.FileSize() - entry.offset) {
-            SetError(error, "image is truncated: " + entry.path + " ends at byte " +
-                                std::to_string(entry.offset + entry.size) +
-                                ", but image size is " + std::to_string(disc.FileSize()) +
-                                " bytes");
+            SetError(error, "image is truncated: " + entry.path + " (offset " +
+                                std::to_string(entry.offset) + ", size " +
+                                std::to_string(entry.size) + ") exceeds image size " +
+                                std::to_string(disc.FileSize()) + " bytes");
             return false;
         }
     }
@@ -954,6 +989,7 @@ void Archive::Close()
         std::fclose(file_);
         file_ = nullptr;
     }
+    path_.clear();
     offset_ = 0;
     fileSize_ = 0;
     entries_.clear();
@@ -1018,21 +1054,35 @@ bool Archive::Open(const std::string &path, uint64_t offset, std::string *error)
 bool Archive::ReadEntry(const ArchiveEntry &entry, std::vector<uint8_t> *out,
                         std::string *error) const
 {
-    if (!file_ || !out) {
+    if (!out) {
+        SetError(error, "output buffer is null");
+        return false;
+    }
+    if (!file_) {
+        out->clear();
         SetError(error, "archive is not open");
         return false;
     }
     const uint64_t relOffset = static_cast<uint64_t>(entry.sector) * IMG_SECTOR;
     const uint64_t byteSize = static_cast<uint64_t>(entry.sectors) * IMG_SECTOR;
     if (relOffset > fileSize_ - offset_ || byteSize > (fileSize_ - offset_) - relOffset) {
+        out->clear();
         SetError(error, "truncated archive entry " + entry.name);
         return false;
     }
+    if (byteSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        out->clear();
+        SetError(error, "archive entry size exceeds addressable memory: " + entry.name);
+        return false;
+    }
     const uint64_t byteOffset = offset_ + relOffset;
-    out->resize(static_cast<size_t>(byteSize));
-    if (byteSize == 0)
+    if (byteSize == 0) {
+        out->clear();
         return true;
+    }
+    out->resize(static_cast<size_t>(byteSize));
     if (!SeekFile64(file_, byteOffset, SEEK_SET) || !ReadExact(file_, out->data(), byteSize)) {
+        out->clear();
         SetError(error, "truncated archive entry " + entry.name);
         return false;
     }
@@ -1045,13 +1095,17 @@ ArchiveWriter::~ArchiveWriter()
 }
 
 ArchiveWriter::ArchiveWriter(ArchiveWriter &&other) noexcept
-    : file_(other.file_),
+    : path_(std::move(other.path_)),
+      file_(other.file_),
       expectedCount_(other.expectedCount_),
+      reservedHeaderBytes_(other.reservedHeaderBytes_),
       sector_(other.sector_),
       directory_(std::move(other.directory_))
 {
+    other.path_.clear();
     other.file_ = nullptr;
     other.expectedCount_ = 0;
+    other.reservedHeaderBytes_ = 0;
     other.sector_ = 0;
 }
 
@@ -1059,12 +1113,16 @@ ArchiveWriter &ArchiveWriter::operator=(ArchiveWriter &&other) noexcept
 {
     if (this != &other) {
         Abort();
+        path_ = std::move(other.path_);
         file_ = other.file_;
         expectedCount_ = other.expectedCount_;
+        reservedHeaderBytes_ = other.reservedHeaderBytes_;
         sector_ = other.sector_;
         directory_ = std::move(other.directory_);
+        other.path_.clear();
         other.file_ = nullptr;
         other.expectedCount_ = 0;
+        other.reservedHeaderBytes_ = 0;
         other.sector_ = 0;
     }
     return *this;
@@ -1076,30 +1134,62 @@ void ArchiveWriter::Abort()
         std::fclose(file_);
         file_ = nullptr;
     }
+    std::string pathToRemove = std::move(path_);
+    path_.clear();
     expectedCount_ = 0;
+    reservedHeaderBytes_ = 0;
     sector_ = 0;
     directory_.clear();
+    if (!pathToRemove.empty())
+        PathUtil::RemoveFileUtf8(pathToRemove);
 }
 
 bool ArchiveWriter::Open(const std::string &path, uint32_t expectedCount, std::string *error)
 {
     Abort();
+    if (expectedCount > MAX_ARCHIVE_ENTRIES) {
+        SetError(error, "archive entry count exceeds maximum supported limit");
+        return false;
+    }
+    const uint64_t headerBytes = 8u + static_cast<uint64_t>(expectedCount) * IMG_ENTRY_SIZE;
+    const uint64_t reservedSectors = (headerBytes + IMG_SECTOR - 1u) / IMG_SECTOR;
+    const uint64_t reservedBytes = reservedSectors * IMG_SECTOR;
+    if (reservedBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        SetError(error, "archive header size exceeds addressable memory");
+        return false;
+    }
     file_ = OpenFileWrite(path);
     if (!file_) {
         SetError(error, "cannot open archive for writing: " + path);
         return false;
     }
+    path_ = path;
     expectedCount_ = expectedCount;
-    const uint64_t headerBytes = 8 + static_cast<uint64_t>(expectedCount) * IMG_ENTRY_SIZE;
-    sector_ = (headerBytes + IMG_SECTOR - 1) / IMG_SECTOR;
+    reservedHeaderBytes_ = reservedBytes;
+    sector_ = reservedSectors;
     directory_.reserve(static_cast<size_t>(expectedCount) * IMG_ENTRY_SIZE);
 
-    std::vector<uint8_t> zeros(static_cast<size_t>(sector_ * IMG_SECTOR), 0);
+    std::vector<uint8_t> zeros(static_cast<size_t>(reservedBytes), 0);
     if (!WriteExact(file_, zeros.data(), zeros.size())) {
         Abort();
         SetError(error, "failed reserving archive header in " + path);
         return false;
     }
+    return true;
+}
+
+bool ArchiveWriter::SetExpectedCount(uint32_t count, std::string *error)
+{
+    if (!file_) {
+        SetError(error, "archive writer is not open");
+        return false;
+    }
+    if (count > MAX_ARCHIVE_ENTRIES ||
+        8u + static_cast<uint64_t>(count) * IMG_ENTRY_SIZE > reservedHeaderBytes_) {
+        SetError(error, "expected archive entry count exceeds reserved header capacity");
+        return false;
+    }
+    expectedCount_ = count;
     return true;
 }
 
@@ -1110,7 +1200,12 @@ bool ArchiveWriter::Add(const std::string &name, const uint8_t *data, size_t siz
         SetError(error, "archive writer is not open");
         return false;
     }
-    const uint64_t sectors64 = (static_cast<uint64_t>(size) + IMG_SECTOR - 1) / IMG_SECTOR;
+    if (size > 0 && !data) {
+        SetError(error, "archive entry buffer is null for " + name);
+        return false;
+    }
+    const uint64_t size64 = static_cast<uint64_t>(size);
+    const uint64_t sectors64 = size64 / IMG_SECTOR + (size64 % IMG_SECTOR != 0u ? 1u : 0u);
     if (sectors64 > 0xFFFFu) {
         SetError(error, name + " is too large for an archive entry");
         return false;
@@ -1119,9 +1214,30 @@ bool ArchiveWriter::Add(const std::string &name, const uint8_t *data, size_t siz
         SetError(error, name + " is too long for an archive entry");
         return false;
     }
+    if (name.find('\0') != std::string::npos) {
+        SetError(error, "archive entry name contains embedded NUL byte");
+        return false;
+    }
+    if (8u + static_cast<uint64_t>(directory_.size()) + IMG_ENTRY_SIZE > reservedHeaderBytes_) {
+        SetError(error, "archive entry count exceeds reserved header capacity");
+        return false;
+    }
     if (sector_ > std::numeric_limits<uint32_t>::max()) {
         SetError(error, name + " exceeds 32-bit archive sector range");
         return false;
+    }
+
+    if (size > 0 && !WriteExact(file_, data, size)) {
+        SetError(error, "failed writing archive entry " + name);
+        return false;
+    }
+    const size_t pad = static_cast<size_t>(sectors64 * IMG_SECTOR - size64);
+    if (pad > 0) {
+        static const uint8_t kZeroSector[IMG_SECTOR] = {0};
+        if (!WriteExact(file_, kZeroSector, pad)) {
+            SetError(error, "failed writing archive padding for " + name);
+            return false;
+        }
     }
 
     uint8_t rec[IMG_ENTRY_SIZE];
@@ -1131,19 +1247,6 @@ bool ArchiveWriter::Add(const std::string &name, const uint8_t *data, size_t siz
     WriteU16LE(rec + 6, 0);
     std::memcpy(rec + 8, name.data(), name.size());
     directory_.insert(directory_.end(), rec, rec + IMG_ENTRY_SIZE);
-
-    if (size > 0 && !WriteExact(file_, data, size)) {
-        SetError(error, "failed writing archive entry " + name);
-        return false;
-    }
-    const size_t pad = static_cast<size_t>(sectors64 * IMG_SECTOR - size);
-    if (pad > 0) {
-        static const uint8_t kZeroSector[IMG_SECTOR] = {0};
-        if (!WriteExact(file_, kZeroSector, pad)) {
-            SetError(error, "failed writing archive padding for " + name);
-            return false;
-        }
-    }
     sector_ += sectors64;
     return true;
 }
@@ -1166,6 +1269,11 @@ bool ArchiveWriter::Close(std::string *error)
                             std::to_string(expectedCount_) + " announced");
         return false;
     }
+    if (8u + static_cast<uint64_t>(directory_.size()) > reservedHeaderBytes_) {
+        Abort();
+        SetError(error, "archive directory exceeds reserved header capacity");
+        return false;
+    }
     uint8_t header[8];
     std::memcpy(header, IMG_MAGIC, 4);
     WriteU32LE(header + 4, expectedCount_);
@@ -1176,11 +1284,16 @@ bool ArchiveWriter::Close(std::string *error)
         return false;
     }
     FILE *handle = file_;
+    std::string finalPath = std::move(path_);
     file_ = nullptr;
+    path_.clear();
     expectedCount_ = 0;
+    reservedHeaderBytes_ = 0;
     sector_ = 0;
     directory_.clear();
     if (std::fclose(handle) != 0) {
+        if (!finalPath.empty())
+            PathUtil::RemoveFileUtf8(finalPath);
         SetError(error, "failed closing archive file");
         return false;
     }

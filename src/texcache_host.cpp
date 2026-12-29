@@ -2,6 +2,7 @@
 
 #include "texcache.h"
 #include "texcache_generate.h"
+#include "utf8_path.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,6 +20,7 @@
 #endif
 #include <windows.h>
 #include <direct.h>
+#include <fcntl.h>
 #include <io.h>
 
 #ifndef THREAD_PRIORITY_BELOW_NORMAL
@@ -30,8 +32,20 @@
 #ifndef ERROR_ACCESS_DENIED
 #define ERROR_ACCESS_DENIED 5L
 #endif
+#ifndef ERROR_FILE_EXISTS
+#define ERROR_FILE_EXISTS 80L
+#endif
+#ifndef ERROR_ALREADY_EXISTS
+#define ERROR_ALREADY_EXISTS 183L
+#endif
 #ifndef MOVEFILE_REPLACE_EXISTING
 #define MOVEFILE_REPLACE_EXISTING 0x00000001
+#endif
+#ifndef MOVEFILE_WRITE_THROUGH
+#define MOVEFILE_WRITE_THROUGH 0x00000008
+#endif
+#ifndef FILE_NAME_NORMALIZED
+#define FILE_NAME_NORMALIZED 0x0
 #endif
 #else
 #include <dirent.h>
@@ -46,6 +60,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cwchar>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -63,7 +78,8 @@ const uint32_t MAX_SECTORS = 1u << 24;
 const unsigned MAX_THREADS = 256;
 const unsigned MAX_WALK_DEPTH = 8;
 const char MAIN_SCM_SHA256[] = "601def3baae766ce6a23e2f0b9b48f6b33c9a64e2fc32eb4f22ddea8b868b0fa";
-const char TRAK_LKUP_MD5[] = "78c9a387cd645327f40db34cddb4f54e";
+const char TRAK_LKUP_MD5_A[] = "78c9a387cd645327f40db34cddb4f54e";
+const char TRAK_LKUP_MD5_B[] = "528e75d663b8bae072a01351081a2145";
 
 void Logf(FILE *log, const char *format, ...)
 {
@@ -96,7 +112,9 @@ void LowerWorkerPriority()
 void RemoveFilePath(const std::string &path)
 {
 #ifdef _WIN32
-    _unlink(path.c_str());
+    std::wstring wide;
+    if (PathUtil::Utf8ToWide(path, &wide))
+        _wunlink(wide.c_str());
 #else
     unlink(path.c_str());
 #endif
@@ -132,13 +150,12 @@ bool IsSeparator(char value)
 #ifdef _WIN32
 std::string WinError(DWORD code)
 {
-    char *buffer = nullptr;
-    DWORD length = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+    wchar_t *buffer = nullptr;
+    DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
                                       FORMAT_MESSAGE_IGNORE_INSERTS,
-                                  nullptr, code, 0, (LPSTR)&buffer, 0, nullptr);
+                                  nullptr, code, 0, reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
     std::string message;
-    if (length && buffer) {
-        message.assign(buffer, length);
+    if (length && buffer && PathUtil::WideToUtf8(buffer, length, &message)) {
         while (!message.empty() && (message.back() == '\r' || message.back() == '\n' || message.back() == ' '))
             message.pop_back();
     } else {
@@ -162,9 +179,15 @@ std::string StripTrailingSeparators(std::string path)
 // Retry atomic file replacement when antivirus scanners hold transient handles.
 bool MoveReplaceWithRetry(const std::string &source, const std::string &destination, DWORD *lastError)
 {
+    std::wstring wideSrc, wideDst;
+    if (!PathUtil::Utf8ToWide(source, &wideSrc) || !PathUtil::Utf8ToWide(destination, &wideDst)) {
+        if (lastError)
+            *lastError = ERROR_INVALID_NAME;
+        return false;
+    }
     const int maxRetries = 20;
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
-        if (MoveFileExA(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(wideSrc.c_str(), wideDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             if (lastError)
                 *lastError = ERROR_SUCCESS;
             return true;
@@ -189,7 +212,12 @@ public:
     {
         Close();
 #ifdef _WIN32
-        file_ = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        std::wstring wide;
+        if (!PathUtil::Utf8ToWide(path, &wide)) {
+            *error = path + ": invalid UTF-8 path";
+            return false;
+        }
+        file_ = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
             *error = path + ": " + WinError(GetLastError());
@@ -208,7 +236,7 @@ public:
         }
         size = (size_t)info.QuadPart;
         if (size) {
-            mapping_ = CreateFileMappingA(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
             if (!mapping_) {
                 *error = path + ": " + WinError(GetLastError());
                 Close();
@@ -224,7 +252,8 @@ public:
         }
         return true;
 #else
-        fd_ = open(path.c_str(), O_RDONLY);
+        errno = 0;
+        fd_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             *error = path + ": " + strerror(errno);
             return false;
@@ -365,25 +394,37 @@ std::string Normalize(const std::string &path)
 #ifdef _WIN32
 bool IsDirectory(const std::string &path)
 {
-    DWORD attrs = GetFileAttributesA(path.c_str());
+    std::wstring wide;
+    if (!PathUtil::Utf8ToWide(path, &wide))
+        return false;
+    DWORD attrs = GetFileAttributesW(wide.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 bool IsFile(const std::string &path)
 {
-    DWORD attrs = GetFileAttributesA(path.c_str());
+    std::wstring wide;
+    if (!PathUtil::Utf8ToWide(path, &wide))
+        return false;
+    DWORD attrs = GetFileAttributesW(wide.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 bool IsSymlink(const std::string &path)
 {
-    DWORD attrs = GetFileAttributesA(path.c_str());
+    std::wstring wide;
+    if (!PathUtil::Utf8ToWide(path, &wide))
+        return false;
+    DWORD attrs = GetFileAttributesW(wide.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
 bool PathExists(const std::string &path)
 {
-    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::wstring wide;
+    if (!PathUtil::Utf8ToWide(path, &wide))
+        return false;
+    return GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 std::vector<std::string> ListDirectory(const std::string &path)
@@ -392,14 +433,20 @@ std::vector<std::string> ListDirectory(const std::string &path)
     if (path.empty())
         return names;
     std::string pattern = IsSeparator(path.back()) ? path + "*" : path + "\\*";
-    WIN32_FIND_DATAA entry;
-    HANDLE handle = FindFirstFileA(pattern.c_str(), &entry);
+    std::wstring widePattern;
+    if (!PathUtil::Utf8ToWide(pattern, &widePattern))
+        return names;
+    WIN32_FIND_DATAW entry;
+    HANDLE handle = FindFirstFileW(widePattern.c_str(), &entry);
     if (handle == INVALID_HANDLE_VALUE)
         return names;
     do {
-        if (strcmp(entry.cFileName, ".") && strcmp(entry.cFileName, ".."))
-            names.push_back(entry.cFileName);
-    } while (FindNextFileA(handle, &entry));
+        if (wcscmp(entry.cFileName, L".") != 0 && wcscmp(entry.cFileName, L"..") != 0) {
+            std::string utf8Name;
+            if (PathUtil::WideToUtf8(entry.cFileName, wcslen(entry.cFileName), &utf8Name))
+                names.push_back(std::move(utf8Name));
+        }
+    } while (FindNextFileW(handle, &entry));
     FindClose(handle);
     std::sort(names.begin(), names.end());
     return names;
@@ -494,9 +541,26 @@ std::vector<std::string> SplitPath(const std::string &path)
     return parts;
 }
 
+bool IsSafeRelativePath(const std::string &path)
+{
+    if (path.empty() || path.find('\0') != std::string::npos)
+        return false;
+    if (path[0] == '/' || path[0] == '\\')
+        return false;
+    if (path.size() >= 2 && isalpha((unsigned char)path[0]) && path[1] == ':')
+        return false;
+    for (const std::string &part : SplitPath(path)) {
+        if (part == "..")
+            return false;
+    }
+    return true;
+}
+
 // Relative path with on-disk spelling, or empty
 std::string ResolveCase(const std::string &root, const std::string &relative)
 {
+    if (!IsSafeRelativePath(relative))
+        return std::string();
     std::string resolved;
     for (const std::string &part : SplitPath(relative)) {
         std::string direct = Join(resolved, part);
@@ -523,11 +587,39 @@ std::string RealPath(const std::string &path)
 #ifdef _WIN32
     if (path.empty())
         return std::string();
-    char *resolved = _fullpath(nullptr, path.c_str(), 0);
+    std::wstring wide;
+    if (!PathUtil::Utf8ToWide(path, &wide))
+        return std::string();
+    HANDLE handle = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        DWORD needed = GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED);
+        std::string finalUtf8;
+        if (needed > 0 && needed < 32768) {
+            std::wstring buf(needed, L'\0');
+            DWORD got = GetFinalPathNameByHandleW(handle, &buf[0], needed, FILE_NAME_NORMALIZED);
+            if (got > 0 && got < needed) {
+                buf.resize(got);
+                if (buf.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+                    buf = L"\\\\" + buf.substr(8);
+                else if (buf.compare(0, 4, L"\\\\?\\") == 0)
+                    buf = buf.substr(4);
+                PathUtil::WideToUtf8(buf, &finalUtf8);
+            }
+        }
+        CloseHandle(handle);
+        if (!finalUtf8.empty())
+            return StripTrailingSeparators(finalUtf8);
+    }
+    wchar_t *resolved = _wfullpath(nullptr, wide.c_str(), 0);
     if (!resolved)
         return std::string();
-    std::string result = StripTrailingSeparators(resolved);
+    std::string result;
+    bool converted = PathUtil::WideToUtf8(resolved, wcslen(resolved), &result);
     free(resolved);
+    if (!converted)
+        return std::string();
+    result = StripTrailingSeparators(result);
     return PathExists(result) ? result : std::string();
 #else
     char buffer[PATH_MAX];
@@ -554,19 +646,45 @@ std::string ProspectivePath(const std::string &path)
 {
 #ifdef _WIN32
     if (path.empty()) {
-        char *cwd = _getcwd(nullptr, 0);
+        wchar_t *cwd = _wgetcwd(nullptr, 0);
         if (!cwd)
             return std::string();
-        std::string result = StripTrailingSeparators(cwd);
+        std::string result;
+        bool converted = PathUtil::WideToUtf8(cwd, wcslen(cwd), &result);
         free(cwd);
-        return result;
+        return converted ? StripTrailingSeparators(result) : std::string();
     }
-    char *resolved = _fullpath(nullptr, path.c_str(), 0);
+    std::wstring wide;
+    if (!PathUtil::Utf8ToWide(path, &wide))
+        return std::string();
+    wchar_t *resolved = _wfullpath(nullptr, wide.c_str(), 0);
     if (!resolved)
         return std::string();
-    std::string result = StripTrailingSeparators(resolved);
+    std::string full;
+    bool converted = PathUtil::WideToUtf8(resolved, wcslen(resolved), &full);
     free(resolved);
-    return result;
+    if (!converted)
+        return std::string();
+    full = StripTrailingSeparators(full);
+    std::string probe = full;
+    std::vector<std::string> tail;
+    while (!probe.empty()) {
+        std::string real = RealPath(probe);
+        if (!real.empty()) {
+            for (size_t i = tail.size(); i-- > 0;)
+                real = Join(real, tail[i]);
+            return StripTrailingSeparators(real);
+        }
+        std::string parent = ParentDirectory(probe);
+        if (parent.empty() || parent == probe)
+            break;
+        size_t sep = probe.find_last_of("/\\");
+        if (sep == std::string::npos || sep + 1 >= probe.size())
+            break;
+        tail.push_back(probe.substr(sep + 1));
+        probe = parent;
+    }
+    return full;
 #else
     std::string absolute = path;
     if (absolute.empty() || absolute[0] != '/') {
@@ -643,8 +761,13 @@ bool MakeDirectories(const std::string &path)
         if (!current.empty() && !IsSeparator(current.back()) && current.back() != ':')
             current += '\\';
         current += part;
-        if (!IsDirectory(current) && _mkdir(current.c_str()) != 0 && errno != EEXIST)
-            return false;
+        if (!IsDirectory(current)) {
+            std::wstring wideCur;
+            if (!PathUtil::Utf8ToWide(current, &wideCur))
+                return false;
+            if (_wmkdir(wideCur.c_str()) != 0 && errno != EEXIST)
+                return false;
+        }
     }
     return IsDirectory(path);
 #else
@@ -718,15 +841,19 @@ std::vector<std::string> ImgCandidates(const std::string &game)
     candidates.push_back("models/gta_int.img");
     std::string dat = ResolveCase(game, "data/gta.dat");
     if (!dat.empty()) {
-        FILE *file = fopen(Join(game, dat).c_str(), "rb");
+        FILE *file = PathUtil::OpenFileUtf8(Join(game, dat), "rb");
         char line[512];
         while (file && fgets(line, sizeof(line), file)) {
             if (strncmp(line, "IMG", 3) != 0 || (line[3] != ' ' && line[3] != '\t'))
                 continue;
-            std::string path(line + 4);
-            while (!path.empty() && (path.back() == '\r' || path.back() == '\n' || path.back() == ' '))
+            const char *p = line + 3;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            std::string path(p);
+            while (!path.empty() &&
+                   (path.back() == '\r' || path.back() == '\n' || path.back() == ' ' || path.back() == '\t'))
                 path.pop_back();
-            if (!path.empty())
+            if (IsSafeRelativePath(path))
                 candidates.push_back(path);
         }
         if (file)
@@ -1215,7 +1342,7 @@ struct Md5 {
 
 template <typename Hasher, size_t DigestBytes> bool HashFile(const std::string &path, std::string *hex)
 {
-    FILE *file = fopen(path.c_str(), "rb");
+    FILE *file = PathUtil::OpenFileUtf8(path, "rb");
     if (!file)
         return false;
     Hasher hasher;
@@ -1516,11 +1643,20 @@ template <typename Visit> bool ForEachTexture(const uint8_t *data, size_t bytes,
 
 bool WritePng(const std::string &path, const uint8_t *rgba, unsigned width, unsigned height)
 {
+    if (!rgba || width == 0 || height == 0)
+        return false;
+    const size_t widthSz = (size_t)width;
+    const size_t heightSz = (size_t)height;
+    if (widthSz > (SIZE_MAX - 1u) / 4u)
+        return false;
+    const size_t rowBytes = widthSz * 4u + 1u;
+    if (rowBytes > SIZE_MAX / heightSz)
+        return false;
     std::vector<uint8_t> raw;
-    raw.reserve((size_t)(width * 4 + 1) * height);
+    raw.reserve(rowBytes * heightSz);
     for (unsigned y = 0; y < height; y++) {
         raw.push_back(0);
-        raw.insert(raw.end(), rgba + (size_t)y * width * 4, rgba + (size_t)(y + 1) * width * 4);
+        raw.insert(raw.end(), rgba + (size_t)y * widthSz * 4u, rgba + (size_t)(y + 1u) * widthSz * 4u);
     }
     std::vector<uint8_t> zlib;
     zlib.push_back(0x78);
@@ -1545,8 +1681,10 @@ bool WritePng(const std::string &path, const uint8_t *rgba, unsigned width, unsi
     uint32_t adler = (b << 16) | a;
     for (int shift = 24; shift >= 0; shift -= 8)
         zlib.push_back((uint8_t)(adler >> shift));
+    if (zlib.size() > UINT32_MAX)
+        return false;
 
-    FILE *file = fopen(path.c_str(), "wb");
+    FILE *file = PathUtil::OpenFileUtf8(path, "wb");
     if (!file)
         return false;
     static const uint8_t signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
@@ -1572,7 +1710,12 @@ bool WritePng(const std::string &path, const uint8_t *rgba, unsigned width, unsi
     chunk("IHDR", ihdr);
     chunk("IDAT", zlib);
     chunk("IEND", std::vector<uint8_t>());
-    return fclose(file) == 0 && ok;
+    bool closed = fclose(file) == 0;
+    if (!closed || !ok) {
+        RemoveFilePath(path);
+        return false;
+    }
+    return true;
 }
 
 GameInspection InspectGameDirectory(const std::string &path)
@@ -1671,7 +1814,7 @@ GameInspection InspectGameDirectory(const std::string &path)
             result.hasTrakLkup = true;
             std::string digest;
             if (HashFile<Md5, 16>(trakFull, &digest))
-                result.trakLkupMatches10 = digest == TRAK_LKUP_MD5;
+                result.trakLkupMatches10 = (digest == TRAK_LKUP_MD5_A || digest == TRAK_LKUP_MD5_B);
         }
     }
 
@@ -1702,7 +1845,7 @@ bool QueryFreeDiskBytes(const std::string &path, uint64_t *freeBytes)
     *freeBytes = 0;
     try {
         std::error_code ec;
-        std::filesystem::path probe = path.empty() ? std::filesystem::current_path(ec) : std::filesystem::path(path);
+        std::filesystem::path probe = path.empty() ? std::filesystem::current_path(ec) : PathUtil::PathFromUtf8(path);
         if (ec || probe.empty())
             return false;
         std::filesystem::path absolute = std::filesystem::absolute(probe, ec);
@@ -1962,18 +2105,26 @@ int Convert(const Options &options, Summary *summary)
         allReused = allReused && item->reuse;
     if (allReused) {
         uint32_t sector = header.dataSector;
+        bool sectorOk = true;
         for (const std::unique_ptr<Item> &item : items) {
             if (item->slot.state == TexCache::SLOT_CONVERTED) {
+                uint32_t entrySectors = Sectors(item->slot.nativeBytes);
+                if ((uint64_t)sector + (uint64_t)entrySectors >= MAX_SECTORS) {
+                    sectorOk = false;
+                    break;
+                }
                 item->slot.nativeSector = sector;
-                item->slot.nativeSectors = Sectors(item->slot.nativeBytes);
-                sector += item->slot.nativeSectors;
+                item->slot.nativeSectors = entrySectors;
+                sector += entrySectors;
             }
         }
-        std::vector<uint8_t> tables;
-        BuildTables(sources, items, header, &tables);
-        uint64_t expected = (uint64_t)sector * TexCache::SECTOR_BYTES;
-        summary->upToDate = old.file.size == expected && old.file.size >= tables.size() &&
-                            memcmp(old.file.data, tables.data(), tables.size()) == 0;
+        if (sectorOk) {
+            std::vector<uint8_t> tables;
+            BuildTables(sources, items, header, &tables);
+            uint64_t expected = (uint64_t)sector * TexCache::SECTOR_BYTES;
+            summary->upToDate = old.file.size == expected && old.file.size >= tables.size() &&
+                                memcmp(old.file.data, tables.data(), tables.size()) == 0;
+        }
     }
 
     uint64_t oldCacheBytes = old.file.size;
@@ -2050,20 +2201,102 @@ int Convert(const Options &options, Summary *summary)
             Logf(log, "texcache: cancelled\n");
             return 130;
         }
-#ifdef _WIN32
-        file = fopen(temporary.c_str(), "wb");
-        if (!file) {
-#else
-        file = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (file < 0) {
-#endif
-            Logf(log, "texcache: %s: %s\n", temporary.c_str(), strerror(errno));
+        if (IsSymlink(cachePath)) {
+            Logf(log, "texcache: %s: refusing to overwrite symlink\n", cachePath.c_str());
             return 1;
+        }
+        if (IsSymlink(temporary)) {
+            Logf(log, "texcache: %s: refusing to use symlink temporary file\n", temporary.c_str());
+            return 1;
+        }
+        {
+            const std::string baseTemp = temporary;
+            std::string openErr;
+            bool opened = false;
+#ifdef _WIN32
+            const unsigned long pid = (unsigned long)GetCurrentProcessId();
+            for (unsigned attempt = 0; attempt < 64; ++attempt) {
+                std::string candidate = (attempt == 0)
+                                            ? baseTemp
+                                            : (baseTemp + "." + std::to_string(pid) + "." + std::to_string(attempt));
+                std::wstring wideTemp;
+                if (!PathUtil::Utf8ToWide(candidate, &wideTemp)) {
+                    openErr = candidate + ": invalid UTF-8 path";
+                    break;
+                }
+                HANDLE h = CreateFileW(wideTemp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_BINARY);
+                    if (fd < 0) {
+                        CloseHandle(h);
+                        DeleteFileW(wideTemp.c_str());
+                        openErr = candidate + ": failed to open file descriptor";
+                        break;
+                    }
+                    file = _fdopen(fd, "wb");
+                    if (!file) {
+                        _close(fd);
+                        DeleteFileW(wideTemp.c_str());
+                        openErr = candidate + ": failed to open output stream";
+                        break;
+                    }
+                    temporary = candidate;
+                    opened = true;
+                    break;
+                }
+                DWORD code = GetLastError();
+                if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) {
+                    if (IsSymlink(candidate)) {
+                        openErr = candidate + ": refusing to use symlink temporary file";
+                        break;
+                    }
+                    continue;
+                }
+                openErr = candidate + ": " + WinError(code);
+                break;
+            }
+#else
+            const unsigned long pid = (unsigned long)getpid();
+            for (unsigned attempt = 0; attempt < 64; ++attempt) {
+                std::string candidate = (attempt == 0)
+                                            ? baseTemp
+                                            : (baseTemp + "." + std::to_string(pid) + "." + std::to_string(attempt));
+                errno = 0;
+                file = open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+                if (file >= 0) {
+                    temporary = candidate;
+                    opened = true;
+                    break;
+                }
+                int openErrno = errno;
+                if (openErrno == EEXIST) {
+                    if (IsSymlink(candidate)) {
+                        openErr = candidate + ": refusing to use symlink temporary file";
+                        break;
+                    }
+                    continue;
+                }
+                if (openErrno == ELOOP) {
+                    openErr = candidate + ": refusing to use symlink temporary file";
+                    break;
+                }
+                openErr = candidate + ": " + strerror(openErrno);
+                break;
+            }
+#endif
+            if (!opened) {
+                if (openErr.empty())
+                    openErr = baseTemp + ": unable to allocate exclusive temporary file";
+                Logf(log, "texcache: %s\n", openErr.c_str());
+                return 1;
+            }
         }
 
         std::vector<uint8_t> zeros((size_t)header.dataSector * TexCache::SECTOR_BYTES, 0);
+        errno = 0;
         if (!WriteAll(file, zeros.data(), zeros.size())) {
-            writeError = strerror(errno);
+            writeError = errno ? strerror(errno) : "short write";
             abortCleanup();
             Logf(log, "texcache: writing %s failed: %s\n", cachePath.c_str(), writeError.c_str());
             return 1;
@@ -2216,20 +2449,29 @@ int Convert(const Options &options, Summary *summary)
         if (item.slot.state == TexCache::SLOT_CONVERTED && !summary->upToDate) {
             const uint8_t *data = item.reuse ? item.reuseData : item.native.Data();
             size_t bytes = item.reuse ? item.slot.nativeBytes : item.native.Size();
-            item.slot.nativeSector = sector;
-            item.slot.nativeBytes = (uint32_t)bytes;
-            item.slot.nativeSectors = Sectors(bytes);
-            if (!item.reuse)
-                item.slot.nativeCrc = TexCache::Crc32(0, data, bytes);
-            size_t pad = (size_t)item.slot.nativeSectors * TexCache::SECTOR_BYTES - bytes;
-            if (!WriteAll(file, data, bytes) || !WriteAll(file, padding, pad)) {
-                writeError = strerror(errno);
+            if (bytes > UINT32_MAX) {
+                writeError = "cache entry exceeds maximum size";
                 ok = false;
-            }
-            sector += item.slot.nativeSectors;
-            if (ok && (uint64_t)sector >= MAX_SECTORS) {
-                writeError = "cache exceeds maximum size";
-                ok = false;
+            } else {
+                uint32_t entrySectors = Sectors(bytes);
+                if ((uint64_t)sector + (uint64_t)entrySectors >= MAX_SECTORS) {
+                    writeError = "cache exceeds maximum size";
+                    ok = false;
+                } else {
+                    item.slot.nativeSector = sector;
+                    item.slot.nativeBytes = (uint32_t)bytes;
+                    item.slot.nativeSectors = entrySectors;
+                    if (!item.reuse)
+                        item.slot.nativeCrc = TexCache::Crc32(0, data, bytes);
+                    size_t pad = (size_t)item.slot.nativeSectors * TexCache::SECTOR_BYTES - bytes;
+                    errno = 0;
+                    if (!WriteAll(file, data, bytes) || !WriteAll(file, padding, pad)) {
+                        writeError = errno ? strerror(errno) : "short write";
+                        ok = false;
+                    } else {
+                        sector += item.slot.nativeSectors;
+                    }
+                }
             }
             if (!ok) {
                 item.native.Release();
@@ -2370,8 +2612,9 @@ int Convert(const Options &options, Summary *summary)
 
         std::vector<uint8_t> tables;
         BuildTables(sources, items, header, &tables);
+        errno = 0;
         if (!WriteAllAt(file, tables.data(), tables.size(), 0)) {
-            writeError = strerror(errno);
+            writeError = errno ? strerror(errno) : "short write";
             ok = false;
         }
 #ifdef _WIN32
@@ -2389,6 +2632,10 @@ int Convert(const Options &options, Summary *summary)
         }
         file = nullptr;
         old.file.Close();
+        if (ok && IsSymlink(cachePath)) {
+            writeError = "refusing to overwrite symlink";
+            ok = false;
+        }
         DWORD moveError = ERROR_SUCCESS;
         if (!ok || !MoveReplaceWithRetry(temporary, cachePath, &moveError)) {
             std::string reason = !ok ? writeError : WinError(moveError);
@@ -2418,7 +2665,7 @@ int Convert(const Options &options, Summary *summary)
             RemoveFilePath(temporary);
             return 1;
         }
-        int directory = open(output.c_str(), O_RDONLY);
+        int directory = open(output.c_str(), O_RDONLY | O_CLOEXEC);
         if (directory >= 0) {
             fsync(directory);
             close(directory);

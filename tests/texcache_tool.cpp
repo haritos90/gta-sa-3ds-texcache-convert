@@ -1291,6 +1291,68 @@ void TestVerifyInvalidGameDir()
     Remove(wrongGame);
 }
 
+void TestHostHardening()
+{
+    // Traversal IMG paths in data/gta.dat are ignored cleanly without escaping game directory.
+    {
+        std::string escapeRoot = work + "/escape-root";
+        std::string escapeGame = escapeRoot + "/game";
+        mkdir(escapeRoot.c_str(), 0755);
+        mkdir(escapeGame.c_str(), 0755);
+        mkdir((escapeGame + "/models").c_str(), 0755);
+        mkdir((escapeGame + "/data").c_str(), 0755);
+
+        std::vector<Entry> outside(1);
+        outside[0].name = "secret.txd";
+        outside[0].data = Txd({Texture("secret", 8, 8, 1, false)});
+        CHECK(WriteFile(escapeRoot + "/outside.img", Img(outside)));
+
+        std::vector<Entry> inside(1);
+        inside[0].name = "ok.txd";
+        inside[0].data = Txd({Texture("ok", 8, 8, 2, false)});
+        CHECK(WriteFile(escapeGame + "/models/gta3.img", Img(inside)));
+
+        const char dat[] = "IMG ../outside.img\r\nIMG /etc/passwd\r\nIMG C:\\escape.img\r\n";
+        CHECK(WriteFile(escapeGame + "/data/gta.dat", Bytes(dat, dat + sizeof(dat) - 1)));
+
+        TexCacheHost::Options opts;
+        opts.gameDirectory = escapeGame;
+        opts.outputDirectory = work + "/escape-out";
+        opts.jobs = 1;
+        opts.log = quiet;
+        TexCacheHost::Summary sum;
+        CHECK(TexCacheHost::Convert(opts, &sum) == 0);
+        CHECK(sum.sections.size() == 1 && sum.sections[0].path == "models/gta3.img");
+
+        Remove(escapeRoot);
+        Remove(opts.outputDirectory);
+    }
+
+    // Symlink at textures.cache.tmp or textures.cache is refused without touching the symlink target.
+    {
+        std::string victim = work + "/host-victim.bin";
+        Bytes victimData = {'S', 'A', 'F', 'E'};
+        CHECK(WriteFile(victim, victimData));
+
+        std::string symTmpOut = work + "/sym-tmp-out";
+        mkdir(symTmpOut.c_str(), 0755);
+        CHECK(symlink(victim.c_str(), (Cache(symTmpOut) + ".tmp").c_str()) == 0);
+        TexCacheHost::Summary sum;
+        CHECK(!Run(symTmpOut, 1, false, &sum));
+        CHECK(ReadFile(victim) == victimData);
+
+        std::string symCacheOut = work + "/sym-cache-out";
+        mkdir(symCacheOut.c_str(), 0755);
+        CHECK(symlink(victim.c_str(), Cache(symCacheOut).c_str()) == 0);
+        CHECK(!Run(symCacheOut, 1, true, &sum));
+        CHECK(ReadFile(victim) == victimData);
+
+        Remove(symTmpOut);
+        Remove(symCacheOut);
+        Remove(victim);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -1313,6 +1375,7 @@ int main(int argc, char **argv)
     TestPlanLister();
     TestProgressReuseRaceAndCancel();
     TestVerifyInvalidGameDir();
+    TestHostHardening();
     fclose(quiet);
     if (failures) {
         fprintf(stderr, "%d texcache tool check(s) failed\n", failures);

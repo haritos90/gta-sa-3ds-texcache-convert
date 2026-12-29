@@ -67,6 +67,14 @@ Bytes MakeBytes(const std::string &s)
     return Bytes(s.begin(), s.end());
 }
 
+size_t BoundedStrLen(const char *s, size_t maxLen)
+{
+    size_t len = 0;
+    while (len < maxLen && s[len] != '\0')
+        ++len;
+    return len;
+}
+
 // Synthetic RenderWare PS2 TXD builder matching port/3ds/tests/test_ps2_world.py.
 Bytes MakeRwChunk(uint32_t kind, const Bytes &payload, uint32_t version = 0x1803FFFFu)
 {
@@ -309,20 +317,30 @@ std::vector<ParsedPcTexture> ParsePcTxd(const Bytes &data)
         uint32_t kind = ReadLe32(data.data() + pos);
         uint32_t size = ReadLe32(data.data() + pos + 4);
         size_t payload = pos + 12;
+        CHECK(size <= dictEnd - payload);
+        if (size > dictEnd - payload)
+            break;
         if (kind == 0x15u) {
             size_t subPos = payload;
             size_t subEnd = payload + size;
             while (subPos + 12 <= subEnd) {
                 uint32_t subKind = ReadLe32(data.data() + subPos);
                 uint32_t subSize = ReadLe32(data.data() + subPos + 4);
+                CHECK(subSize <= subEnd - subPos - 12);
+                if (subSize > subEnd - subPos - 12)
+                    break;
                 if (subKind == 1u) {
                     const uint8_t *p = data.data() + subPos + 12;
                     CHECK(subSize >= 88);
+                    if (subSize < 88)
+                        break;
                     ParsedPcTexture t;
                     t.platform = ReadLe32(p);
                     t.filtering = ReadLe32(p + 4);
-                    t.name = std::string(reinterpret_cast<const char *>(p + 8), strnlen(reinterpret_cast<const char *>(p + 8), 32));
-                    t.mask = std::string(reinterpret_cast<const char *>(p + 40), strnlen(reinterpret_cast<const char *>(p + 40), 32));
+                    t.name = std::string(reinterpret_cast<const char *>(p + 8),
+                                         BoundedStrLen(reinterpret_cast<const char *>(p + 8), 32));
+                    t.mask = std::string(reinterpret_cast<const char *>(p + 40),
+                                         BoundedStrLen(reinterpret_cast<const char *>(p + 40), 32));
                     t.raster = ReadLe32(p + 72);
                     t.format = ReadLe32(p + 76);
                     t.width = ReadLe16(p + 80);
@@ -333,13 +351,22 @@ std::vector<ParsedPcTexture> ParsePcTxd(const Bytes &data)
                     t.flags = p[87];
                     size_t off = 88;
                     size_t palBytes = (t.depth == 4) ? 128 : (t.depth == 8 ? 1024 : 0);
+                    CHECK(off + palBytes <= subSize);
+                    if (off + palBytes > subSize)
+                        break;
                     if (palBytes > 0) {
                         t.palette.assign(p + off, p + off + palBytes);
                         off += palBytes;
                     }
                     for (uint8_t m = 0; m < t.mipCount; m++) {
+                        CHECK(off + 4 <= subSize);
+                        if (off + 4 > subSize)
+                            break;
                         uint32_t lvlLen = ReadLe32(p + off);
                         off += 4;
+                        CHECK(lvlLen <= subSize - off);
+                        if (lvlLen > subSize - off)
+                            break;
                         t.levels.emplace_back(p + off, p + off + lvlLen);
                         off += lvlLen;
                     }
@@ -871,7 +898,8 @@ void TestGxtRoundTripAndEfigsAccents()
     std::vector<std::string> names;
     for (size_t i = 0; i < 3; i++) {
         const uint8_t *e = binary.data() + 12 + 12 * i;
-        std::string nm(reinterpret_cast<const char *>(e), strnlen(reinterpret_cast<const char *>(e), 8));
+        std::string nm(reinterpret_cast<const char *>(e),
+                       BoundedStrLen(reinterpret_cast<const char *>(e), 8));
         uint32_t off = ReadLe32(e + 8);
         CHECK((off & 3u) == 0u);
         names.push_back(nm);
@@ -927,6 +955,36 @@ void TestGxtEncodeAndStructureErrors()
     mainTbl.entries[1] = Bytes{'h', 'a', 's', '\0', 'n', 'u', 'l'};
     embeddedNul.tables.push_back(mainTbl);
     CHECK(!Ps2::WriteGxt(embeddedNul, &out, &err));
+
+    // WriteGxt rejects invalid header sizes (non-empty and != 4).
+    Ps2::GxtArchive badHdr;
+    badHdr.header = {4, 0};
+    Ps2::GxtTable okMain;
+    okMain.name = "MAIN";
+    okMain.entries[1] = MakeBytes("ok");
+    badHdr.tables.push_back(okMain);
+    CHECK(!Ps2::WriteGxt(badHdr, &out, &err));
+
+    // ReadGxt rejects malformed TABL/TKEY/TDAT structures cleanly.
+    Bytes validGxt;
+    badHdr.header = {4, 0, 8, 0};
+    CHECK(Ps2::WriteGxt(badHdr, &validGxt, &err));
+
+    Bytes badTablMagic = validGxt;
+    badTablMagic[4] = 'X';
+    CHECK(!Ps2::ReadGxt(badTablMagic.data(), badTablMagic.size(), &parsed, &err));
+
+    Bytes badTablSize = validGxt;
+    badTablSize[8] = 5;  // Not a multiple of 12.
+    CHECK(!Ps2::ReadGxt(badTablSize.data(), badTablSize.size(), &parsed, &err));
+
+    Bytes truncGxt(validGxt.begin(), validGxt.begin() + 16);
+    CHECK(!Ps2::ReadGxt(truncGxt.data(), truncGxt.size(), &parsed, &err));
+
+    Bytes missingNul = validGxt;
+    if (!missingNul.empty())
+        missingNul.back() = 'Z';
+    CHECK(!Ps2::ReadGxt(missingNul.data(), missingNul.size(), &parsed, &err));
 }
 
 void TestButtonTokenRemapping()
@@ -971,6 +1029,20 @@ void TestButtonTokenRemapping()
     CHECK(once == twice);
     CHECK(reps.empty());
     CHECK(Ps2::FindPs2ButtonTokens(twice).empty());
+
+    // Uppercase ~K~~ACTION~ is detected as leftover before normalization and normalized to ~k~~ACTION~.
+    Bytes upperKAction = MakeBytes("Hold ~K~~PED_SPRINT~ and tap ~k~~PED_FIREWEAPON~.");
+    auto beforeLeftover = Ps2::FindPs2ButtonTokens(upperKAction);
+    CHECK(beforeLeftover.size() == 1 && beforeLeftover[0] == "~K~");
+
+    Bytes normalized = Ps2::RemapPs2Tokens("MAIN", 0x11223344u, upperKAction, &reps);
+    CHECK(normalized == MakeBytes("Hold ~k~~PED_SPRINT~ and tap ~k~~PED_FIREWEAPON~."));
+    CHECK(reps.size() == 1 && reps[0].first == "~K~" && reps[0].second == "PED_SPRINT");
+    CHECK(Ps2::FindPs2ButtonTokens(normalized).empty());
+
+    Bytes normalizedAgain = Ps2::RemapPs2Tokens("MAIN", 0x11223344u, normalized, &reps);
+    CHECK(normalizedAgain == normalized);
+    CHECK(reps.empty());
 }
 
 void TestPortTextsAndInjection()
@@ -1127,6 +1199,70 @@ void TestLooseTxdHardening()
     Bytes overflowTxd = MakeRwChunk(0x16u, dictPayload);
     err.clear();
     CHECK(!Ps2::ConvertLooseTxdBytes(overflowTxd.data(), overflowTxd.size(), opts, &out, &report, &err));
+
+    // Zero dimensions and non-STRUCT body sub-chunks are rejected cleanly.
+    Bytes zeroDim = MakeDiscDictionary({MakeDiscTexture("zero", 0, 16, 32, Bytes(64, 0))});
+    CHECK(!Ps2::ConvertLooseTxdBytes(zeroDim.data(), zeroDim.size(), opts, &out, &report, &err));
+
+    // Preserves callback error context when both callback and built-in fallback fail.
+    {
+        Ps2::LooseTxdOptions cbOpts;
+        cbOpts.convertTxd = [](const uint8_t *, size_t, bool, Bytes *, std::string *e) {
+            if (e)
+                *e = "callback-specific-reason";
+            return false;
+        };
+        Bytes junk = MakeBytes("not a txd");
+        err.clear();
+        CHECK(!Ps2::ConvertLooseTxdBytes(junk.data(), junk.size(), cbOpts, &out, &report, &err));
+        CHECK(err.find("callback-specific-reason") != std::string::npos);
+    }
+
+    // Rename target longer than 31 bytes truncates consistently in both TXD bytes and requiredNames check.
+    {
+        Bytes pal8 = MakeGreyPalette(8, nullptr);
+        Bytes simple = MakeDiscDictionary({MakeDiscTexture("orig", 16, 16, 8, Bytes(256, 1), pal8)});
+        const std::string longTarget(40, 'r');
+        const std::string truncTarget(31, 'r');
+        Ps2::LooseTxdOptions renOpts;
+        renOpts.renames = {{"orig", longTarget}};
+        renOpts.requiredNames = {truncTarget};
+        CHECK(Ps2::ConvertLooseTxdBytes(simple.data(), simple.size(), renOpts, &out, &report, &err));
+        auto parsed = ParsePcTxd(out);
+        CHECK(parsed.size() == 1 && parsed[0].name == truncTarget);
+    }
+
+    // ExecuteLoosePlan reports failure details in both result and err when write fails.
+    {
+        Bytes gras07;
+        auto files = BuildMinimalDiscFiles(false, &gras07);
+        std::vector<std::string> discPaths;
+        for (const auto &kv : files)
+            discPaths.push_back(kv.first);
+        auto readDisc = [&](const std::string &path, Bytes *dst, std::string *) -> bool {
+            auto it = files.find(path);
+            if (it == files.end())
+                return false;
+            *dst = it->second;
+            return true;
+        };
+        auto readGta3 = [&](const std::string &entry, Bytes *dst, bool *found, std::string *) -> bool {
+            *found = (entry == "gta_procflowers.txd");
+            if (*found)
+                *dst = gras07;
+            return true;
+        };
+        auto failWrite = [](const std::string &, const uint8_t *, size_t, std::string *e) -> bool {
+            if (e)
+                *e = "disk full";
+            return false;
+        };
+        Ps2::LooseRunResult failRes;
+        std::string planErr;
+        CHECK(!Ps2::ExecuteLoosePlan(discPaths, readDisc, readGta3, failWrite, &failRes, nullptr, &planErr));
+        CHECK(!failRes.failures.empty());
+        CHECK(planErr.find("disk full") != std::string::npos);
+    }
 }
 
 }  // namespace

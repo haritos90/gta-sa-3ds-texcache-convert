@@ -5,6 +5,7 @@
 #endif
 
 #include "jojodiff.h"
+#include "utf8_path.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +15,7 @@
 #include <utility>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/types.h>
 #endif
 
@@ -304,7 +306,10 @@ bool MemoryReader::Read(uint8_t *dst, size_t maxBytes, size_t *bytesRead, std::s
 }
 
 MemoryRandomReader::MemoryRandomReader(const uint8_t *data, size_t size)
-    : data_(data), size_(static_cast<int64_t>(size))
+    : data_(data),
+      size_(size > static_cast<size_t>(std::numeric_limits<int64_t>::max())
+                ? std::numeric_limits<int64_t>::max()
+                : static_cast<int64_t>(size))
 {
 }
 
@@ -373,12 +378,26 @@ FileReader::~FileReader()
 bool FileReader::Open(const std::string &path, std::string *error)
 {
     Close();
-    file_ = std::fopen(path.c_str(), "rb");
+    file_ = PathUtil::OpenFileUtf8(path, "rb");
     if (!file_) {
         const int err = errno;
         SetError(error, "jojodiff: open " + path + ": " + std::generic_category().message(err));
         return false;
     }
+#ifndef _WIN32
+    struct stat st {};
+    if (fstat(fileno(file_), &st) != 0) {
+        const int err = errno;
+        Close();
+        SetError(error, "jojodiff: stat " + path + ": " + std::generic_category().message(err));
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        Close();
+        SetError(error, "jojodiff: open " + path + ": " + std::generic_category().message(EISDIR));
+        return false;
+    }
+#endif
     path_ = path;
     return true;
 }
@@ -402,8 +421,9 @@ bool FileReader::Read(uint8_t *dst, size_t maxBytes, size_t *bytesRead, std::str
         *bytesRead = 0;
         return true;
     }
+    errno = 0;
     size_t got = std::fread(dst, 1, maxBytes, file_);
-    if (got == 0 && std::ferror(file_)) {
+    if (got < maxBytes && std::ferror(file_)) {
         const int err = errno;
         SetError(error, "jojodiff: read " + path_ + ": " + std::generic_category().message(err));
         return false;
@@ -420,18 +440,34 @@ FileRandomReader::~FileRandomReader()
 bool FileRandomReader::Open(const std::string &path, std::string *error)
 {
     Close();
-    file_ = std::fopen(path.c_str(), "rb");
+    file_ = PathUtil::OpenFileUtf8(path, "rb");
     if (!file_) {
         const int err = errno;
         SetError(error, "jojodiff: open " + path + ": " + std::generic_category().message(err));
         return false;
     }
+#ifndef _WIN32
+    struct stat st {};
+    if (fstat(fileno(file_), &st) != 0) {
+        const int err = errno;
+        Close();
+        SetError(error, "jojodiff: stat " + path + ": " + std::generic_category().message(err));
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        Close();
+        SetError(error, "jojodiff: open " + path + ": " + std::generic_category().message(EISDIR));
+        return false;
+    }
+#endif
+    errno = 0;
     if (!SeekFile64(file_, 0, SEEK_END)) {
         const int err = errno;
         SetError(error, "jojodiff: seek end of " + path + ": " + std::generic_category().message(err));
         Close();
         return false;
     }
+    errno = 0;
     int64_t endPos = TellFile64(file_);
     if (endPos < 0) {
         const int err = errno;
@@ -439,6 +475,7 @@ bool FileRandomReader::Open(const std::string &path, std::string *error)
         Close();
         return false;
     }
+    errno = 0;
     if (!SeekFile64(file_, 0, SEEK_SET)) {
         const int err = errno;
         SetError(error, "jojodiff: rewind " + path + ": " + std::generic_category().message(err));
@@ -472,8 +509,9 @@ bool FileRandomReader::Read(uint8_t *dst, size_t maxBytes, size_t *bytesRead, st
         *bytesRead = 0;
         return true;
     }
+    errno = 0;
     size_t got = std::fread(dst, 1, maxBytes, file_);
-    if (got == 0 && std::ferror(file_)) {
+    if (got < maxBytes && std::ferror(file_)) {
         const int err = errno;
         SetError(error, "jojodiff: read " + path_ + ": " + std::generic_category().message(err));
         return false;
@@ -536,7 +574,7 @@ bool FileWriter::Open(const std::string &path, std::string *error)
         std::fclose(file_);
         file_ = nullptr;
     }
-    file_ = std::fopen(path.c_str(), "wb");
+    file_ = PathUtil::OpenFileUtf8(path, "wb");
     if (!file_) {
         const int err = errno;
         SetError(error, "jojodiff: create " + path + ": " + std::generic_category().message(err));
@@ -550,6 +588,7 @@ bool FileWriter::Close(std::string *error)
 {
     if (!file_)
         return true;
+    errno = 0;
     int rc = std::fclose(file_);
     file_ = nullptr;
     if (rc != 0) {
@@ -568,6 +607,7 @@ bool FileWriter::Write(const uint8_t *src, size_t bytes, std::string *error)
     }
     if (bytes == 0)
         return true;
+    errno = 0;
     size_t written = std::fwrite(src, 1, bytes, file_);
     if (written != bytes) {
         const int err = errno;
@@ -581,6 +621,7 @@ bool FileWriter::Flush(std::string *error)
 {
     if (!file_)
         return true;
+    errno = 0;
     if (std::fflush(file_) != 0) {
         const int err = errno;
         SetError(error, "jojodiff: flush " + path_ + ": " + std::generic_category().message(err));
@@ -798,6 +839,10 @@ bool ApplyMemory(const uint8_t *src, size_t srcSize, const uint8_t *patch, size_
 {
     if (!dst) {
         SetError(error, "jojodiff: destination buffer must be non-null");
+        return false;
+    }
+    if (srcSize > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        SetError(error, "jojodiff: source buffer size exceeds int64");
         return false;
     }
     dst->clear();

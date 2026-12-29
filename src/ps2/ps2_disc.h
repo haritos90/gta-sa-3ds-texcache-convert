@@ -93,7 +93,8 @@ public:
 
 private:
     bool WalkDirectory(uint32_t sector, uint32_t size, const std::string &prefix, unsigned depth,
-                       std::set<uint32_t> *visitedSectors, std::string *error);
+                       std::map<uint64_t, uint64_t> *visitedExtents, uint64_t *cumulativeBytes,
+                       std::string *error);
 
     std::string path_;
     uint64_t size_ = 0;
@@ -153,14 +154,16 @@ public:
     bool Open(const std::string &path, uint32_t expectedCount, std::string *error = nullptr);
     bool Add(const std::string &name, const uint8_t *data, size_t size, std::string *error = nullptr);
     bool Add(const std::string &name, const std::vector<uint8_t> &data, std::string *error = nullptr);
-    void SetExpectedCount(uint32_t count) { expectedCount_ = count; }
+    bool SetExpectedCount(uint32_t count, std::string *error = nullptr);
     uint32_t WrittenCount() const { return static_cast<uint32_t>(directory_.size() / IMG_ENTRY_SIZE); }
     bool Close(std::string *error = nullptr);
     void Abort();
 
 private:
+    std::string path_;
     FILE *file_ = nullptr;
     uint32_t expectedCount_ = 0;
+    uint64_t reservedHeaderBytes_ = 0;
     uint64_t sector_ = 0;
     std::vector<uint8_t> directory_;
 };

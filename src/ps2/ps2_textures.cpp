@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -11,6 +13,12 @@
 namespace Ps2 {
 
 namespace {
+
+constexpr uint32_t MAX_TEXTURE_DIM = 0xFFFFu;
+constexpr uint64_t MAX_SWIZZLE_PIXELS = 16u * 1024u * 1024u;
+constexpr size_t MAX_BLOCK_ORDER_CACHE_ENTRIES = 32u;
+constexpr size_t MAX_BLOCK_ORDER_CACHE_BYTES = 64u * 1024u * 1024u;
+constexpr size_t MAX_MIP_LEVELS = 255u;
 
 void SetError(std::string *error, const std::string &message)
 {
@@ -53,6 +61,8 @@ std::string HexFormat(uint32_t value)
 
 std::string ExtractText(const std::vector<uint8_t> &data)
 {
+    if (data.empty())
+        return std::string();
     size_t len = 0;
     while (len < data.size() && data[len] != 0)
         ++len;
@@ -95,11 +105,13 @@ std::vector<uint8_t> PackNibbles(const std::vector<uint8_t> &indices)
 bool GetCachedBlockOrder(uint32_t width, uint32_t height,
                          std::shared_ptr<const std::vector<uint32_t>> *out, std::string *error)
 {
+    using CacheKey = std::pair<uint32_t, uint32_t>;
     static std::mutex cacheMutex;
-    static std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<const std::vector<uint32_t>>>
-        cache;
+    static std::map<CacheKey, std::shared_ptr<const std::vector<uint32_t>>> cache;
+    static std::deque<CacheKey> fifoOrder;
+    static size_t cachedBytes = 0;
 
-    const auto key = std::make_pair(width, height);
+    const CacheKey key(width, height);
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
         auto it = cache.find(key);
@@ -113,9 +125,30 @@ bool GetCachedBlockOrder(uint32_t width, uint32_t height,
     if (!BuildBlockOrder(width, height, built.get(), error))
         return false;
 
+    const size_t entryBytes = built->size() * sizeof(uint32_t);
     std::lock_guard<std::mutex> lock(cacheMutex);
-    auto inserted = cache.emplace(key, built);
-    *out = inserted.first->second;
+    auto existing = cache.find(key);
+    if (existing != cache.end()) {
+        *out = existing->second;
+        return true;
+    }
+    if (entryBytes <= MAX_BLOCK_ORDER_CACHE_BYTES) {
+        while (!fifoOrder.empty() &&
+               (cache.size() >= MAX_BLOCK_ORDER_CACHE_ENTRIES ||
+                cachedBytes + entryBytes > MAX_BLOCK_ORDER_CACHE_BYTES)) {
+            const CacheKey victimKey = fifoOrder.front();
+            fifoOrder.pop_front();
+            auto victim = cache.find(victimKey);
+            if (victim != cache.end()) {
+                cachedBytes -= victim->second->size() * sizeof(uint32_t);
+                cache.erase(victim);
+            }
+        }
+        cache.emplace(key, built);
+        fifoOrder.push_back(key);
+        cachedBytes += entryBytes;
+    }
+    *out = built;
     return true;
 }
 
@@ -180,9 +213,14 @@ bool ReadLevel(const uint8_t *pixels, size_t pixelBytes, uint32_t across, uint32
                uint32_t width, uint32_t height, uint32_t depth, std::vector<uint8_t> *out,
                std::string *error)
 {
+    if (width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM) {
+        SetError(error, "invalid texture level dimensions " + std::to_string(width) + " x " +
+                            std::to_string(height));
+        return false;
+    }
     if (depth == 32) {
         const size_t maxPixels = pixelBytes / 4u;
-        if (width == 0 || height == 0 || width > maxPixels || height > maxPixels / width) {
+        if (width > maxPixels || height > maxPixels / width) {
             SetError(error, "a 32-bit picture is too short");
             return false;
         }
@@ -192,9 +230,16 @@ bool ReadLevel(const uint8_t *pixels, size_t pixelBytes, uint32_t across, uint32
     }
 
     // Palettised images are uploaded at half width and height in 32-bit blocks.
-    const uint32_t fullWidth = 2 * across;
-    const uint32_t fullHeight = 2 * down;
-    const uint64_t fullPixels = static_cast<uint64_t>(fullWidth) * fullHeight;
+    const uint64_t fullWidth64 = static_cast<uint64_t>(across) * 2u;
+    const uint64_t fullHeight64 = static_cast<uint64_t>(down) * 2u;
+    if (fullWidth64 == 0 || fullHeight64 == 0 || fullWidth64 > MAX_TEXTURE_DIM ||
+        fullHeight64 > MAX_TEXTURE_DIM) {
+        SetError(error, "invalid palettised upload dimensions");
+        return false;
+    }
+    const uint32_t fullWidth = static_cast<uint32_t>(fullWidth64);
+    const uint32_t fullHeight = static_cast<uint32_t>(fullHeight64);
+    const uint64_t fullPixels = fullWidth64 * fullHeight64;
 
     std::vector<uint8_t> split;
     const uint8_t *indices = pixels;
@@ -278,35 +323,51 @@ bool BuildBlockOrder(uint32_t width, uint32_t height, std::vector<uint32_t> *ord
         SetError(error, "output block order buffer is null");
         return false;
     }
-    const uint64_t total = static_cast<uint64_t>(width) * height;
+    order->clear();
+    if (width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM) {
+        SetError(error, "invalid swizzle dimensions " + std::to_string(width) + " x " +
+                            std::to_string(height));
+        return false;
+    }
+    const uint64_t total = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (total > MAX_SWIZZLE_PIXELS ||
+        total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / sizeof(uint32_t)) {
+        SetError(error, "swizzle dimensions exceed safety limit " + std::to_string(width) + " x " +
+                            std::to_string(height));
+        return false;
+    }
     order->assign(static_cast<size_t>(total), 0);
 
     static const int kInside[8] = {0, 16, 2, 18, 17, 1, 19, 3};
     static const int kRowShift[4] = {0, 1, -1, 0};
 
     for (uint32_t y = 0; y < height; ++y) {
-        const uint32_t odd = y & 1u;
-        const int shiftedY = static_cast<int>(y) + kRowShift[y % 4];
-        const bool swapBlocks = ((y / 4) & 1u) != 0;
+        const uint64_t odd = y & 1u;
+        const int64_t shiftedY = static_cast<int64_t>(y) + kRowShift[y % 4u];
+        const bool swapBlocks = ((y / 4u) & 1u) != 0;
         for (uint32_t x = 0; x < width; ++x) {
-            const uint32_t column = x / 4;
-            const int shift = swapBlocks ? ((column & 1u) == 0 ? 4 : -4) : 0;
-            const int targetX = static_cast<int>(x) + shift;
-            if (shiftedY < 0 || static_cast<uint32_t>(shiftedY) >= height || targetX < 0 ||
-                static_cast<uint32_t>(targetX) >= width) {
+            const uint64_t column = x / 4u;
+            const int64_t shift = swapBlocks ? ((column & 1u) == 0 ? 4 : -4) : 0;
+            const int64_t targetX = static_cast<int64_t>(x) + shift;
+            if (shiftedY < 0 || static_cast<uint64_t>(shiftedY) >= height || targetX < 0 ||
+                static_cast<uint64_t>(targetX) >= width) {
+                order->clear();
                 SetError(error, "invalid swizzle dimensions " + std::to_string(width) + " x " +
                                     std::to_string(height));
                 return false;
             }
-            const size_t target =
-                static_cast<size_t>(shiftedY) * width + static_cast<size_t>(targetX);
-            const uint32_t source = static_cast<uint32_t>(kInside[(column % 4) + 4 * odd]) +
-                                    ((x * 4) % 16) + (x / 16) * 32 + (y - odd) * width;
-            if (source >= total) {
+            const uint64_t target =
+                static_cast<uint64_t>(shiftedY) * width + static_cast<uint64_t>(targetX);
+            const uint64_t source = static_cast<uint64_t>(kInside[(column % 4u) + 4u * odd]) +
+                                    ((static_cast<uint64_t>(x) * 4u) % 16u) +
+                                    (static_cast<uint64_t>(x) / 16u) * 32u +
+                                    (static_cast<uint64_t>(y) - odd) * width;
+            if (target >= total || source >= total) {
+                order->clear();
                 SetError(error, "swizzle source index out of range");
                 return false;
             }
-            (*order)[target] = source;
+            (*order)[static_cast<size_t>(target)] = static_cast<uint32_t>(source);
         }
     }
     return true;
@@ -320,8 +381,8 @@ bool ReadTexture(const Chunk &native, Texture *out, bool tolerateTrailingPadding
         if (child.kind != RW_EXTENSION)
             parts.push_back(&child);
     }
-    if (parts.size() != 4 || parts[0]->data.size() < 8 ||
-        std::memcmp(parts[0]->data.data(), "PS2\0", 4) != 0) {
+    if (parts.size() != 4 || parts[0]->kind != RW_STRUCT || parts[3]->kind != RW_STRUCT ||
+        parts[0]->data.size() < 8 || std::memcmp(parts[0]->data.data(), "PS2\0", 4) != 0) {
         SetError(error, "the texture is not the PlayStation 2's");
         return false;
     }
@@ -337,7 +398,8 @@ bool ReadTexture(const Chunk &native, Texture *out, bool tolerateTrailingPadding
         }
         bodyChildren = &parsedBody;
     }
-    if (bodyChildren->size() != 2 || (*bodyChildren)[0].data.size() < 56) {
+    if (bodyChildren->size() != 2 || (*bodyChildren)[0].kind != RW_STRUCT ||
+        (*bodyChildren)[1].kind != RW_STRUCT || (*bodyChildren)[0].data.size() < 56) {
         SetError(error, "the texture is not the PlayStation 2's");
         return false;
     }
@@ -350,6 +412,12 @@ bool ReadTexture(const Chunk &native, Texture *out, bool tolerateTrailingPadding
     const uint32_t raster = ReadU32LE(head.data.data() + 12);
     const uint32_t texelBytes = ReadU32LE(head.data.data() + 48);
     const uint32_t paletteBytes = ReadU32LE(head.data.data() + 52);
+
+    if (width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM) {
+        SetError(error, "invalid texture dimensions " + std::to_string(width) + " x " +
+                            std::to_string(height));
+        return false;
+    }
 
     const std::vector<uint8_t> &data = pixels.data;
     if ((depth != 4 && depth != 8 && depth != 32) || (raster & RASTER_HAS_HEADERS) == 0 ||
@@ -370,6 +438,10 @@ bool ReadTexture(const Chunk &native, Texture *out, bool tolerateTrailingPadding
     const size_t texelLimit = std::min<size_t>(data.size(), static_cast<size_t>(texelBytes));
     size_t offset = 0;
     while (offset < texelLimit) {
+        if (tex.levels.size() >= MAX_MIP_LEVELS) {
+            SetError(error, "a texture has too many mipmap levels");
+            return false;
+        }
         uint32_t across = 0;
         uint32_t down = 0;
         const uint8_t *upload = nullptr;
@@ -449,17 +521,22 @@ bool ReadDictionary(const uint8_t *data, size_t size, std::vector<Texture> *text
 
     Chunk &dictionary = chunks[0];
     std::vector<Chunk *> natives = dictionary.All(RW_NATIVE_TEXTURE);
+    if (natives.size() > 0xFFFFu) {
+        SetError(error, "texture dictionary holds too many textures");
+        return false;
+    }
     textures->reserve(natives.size());
     for (Chunk *native : natives) {
-        Chunk *body = nullptr;
+        std::vector<Chunk *> structs;
         for (Chunk &child : native->children) {
             if (child.kind == RW_STRUCT)
-                body = &child;
+                structs.push_back(&child);
         }
-        if (!body) {
+        if (structs.size() < 2) {
             SetError(error, "the texture is not the PlayStation 2's");
             return false;
         }
+        Chunk *body = structs.back();
         body->isContainer = true;
         if (!ParseChunks(body->data.data(), 0, body->data.size(), IsNoContainer, &body->children,
                          error)) {

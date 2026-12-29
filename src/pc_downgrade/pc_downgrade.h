@@ -115,6 +115,16 @@ public:
     virtual std::unique_ptr<JojoDiff::SequentialReader> OpenPatch(const std::string &relPath,
                                                                   std::string *error) const = 0;
     virtual std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(std::string *error) const = 0;
+    virtual std::unique_ptr<JojoDiff::SequentialReader> OpenExecutable(
+        std::string *error, const std::atomic<bool> *cancel) const
+    {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            if (error)
+                *error = "operation cancelled";
+            return nullptr;
+        }
+        return OpenExecutable(error);
+    }
 };
 
 struct PatchSourceOptions {
@@ -122,16 +132,19 @@ struct PatchSourceOptions {
     std::string cacheDir;
     std::string expectedSha256;
     bool verifyDefaultSha256 = true;
+    const std::atomic<bool> *cancel = nullptr;
 };
 
 std::string DefaultCachePath(const std::string &cacheDir = "");
 
 std::unique_ptr<PatchProvider> OpenPatchProvider(const PatchSourceOptions &opts, std::string *error);
 std::unique_ptr<PatchProvider> OpenZipPatchProvider(const std::string &zipPath,
-                                                    const std::string &expectedSha256, std::string *error);
+                                                    const std::string &expectedSha256, std::string *error,
+                                                    const std::atomic<bool> *cancel = nullptr);
 std::unique_ptr<PatchProvider> OpenMemoryZipPatchProvider(const uint8_t *data, size_t size,
                                                           std::string *error);
-std::unique_ptr<PatchProvider> OpenDirPatchProvider(const std::string &baseDir, std::string *error);
+std::unique_ptr<PatchProvider> OpenDirPatchProvider(const std::string &baseDir, std::string *error,
+                                                    const std::atomic<bool> *cancel = nullptr);
 
 bool ValidateDirs(const std::string &sourceDir, const std::string &outputDir, std::string *error);
 

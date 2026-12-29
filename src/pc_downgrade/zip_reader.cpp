@@ -5,6 +5,7 @@
 #endif
 
 #include "zip_reader.h"
+#include "utf8_path.h"
 
 #include <algorithm>
 #include <array>
@@ -167,13 +168,14 @@ public:
             return true;
         }
         size_t want = static_cast<size_t>(std::min<uint64_t>(remaining_, maxBytes));
+        errno = 0;
         size_t got = std::fread(dst, 1, want, file_);
+        if (got < want && std::ferror(file_)) {
+            const int err = errno;
+            SetError(error, "zip: read " + path_ + ": " + std::generic_category().message(err));
+            return false;
+        }
         if (got == 0) {
-            if (std::ferror(file_)) {
-                const int err = errno;
-                SetError(error, "zip: read " + path_ + ": " + std::generic_category().message(err));
-                return false;
-            }
             SetError(error, "zip: unexpected EOF reading entry from " + path_);
             return false;
         }
@@ -338,6 +340,10 @@ public:
     // Reads byte-aligned raw bytes, draining buffered bytes from bitBuf_ first.
     bool ReadAlignedBytes(uint8_t *dst, size_t count, std::string *error)
     {
+        if (hasError_) {
+            SetError(error, error_.empty() ? "zip: read deflate stored block failed" : error_);
+            return false;
+        }
         size_t done = 0;
         while (done < count && bitCount_ >= 8) {
             dst[done++] = static_cast<uint8_t>(bitBuf_ & 0xFFu);
@@ -942,11 +948,13 @@ public:
         }
         if (count == 0)
             return true;
+        errno = 0;
         if (!SeekFile64(file_, static_cast<int64_t>(offset), SEEK_SET)) {
             const int err = errno;
             SetError(error, "zip: seek " + path_ + ": " + std::generic_category().message(err));
             return false;
         }
+        errno = 0;
         size_t got = std::fread(dst, 1, count, file_);
         if (got != count) {
             SetError(error, "zip: short read from " + path_);
@@ -1070,28 +1078,48 @@ bool ParseCentralDirectory(const ArchiveReaderOps &ops, std::vector<Entry> *entr
 
     if (eocdOffset >= ZIP64_LOCATOR_SIZE) {
         uint8_t locator[ZIP64_LOCATOR_SIZE];
-        if (!ops.ReadAt(eocdOffset - ZIP64_LOCATOR_SIZE, locator, sizeof(locator), error))
+        const uint64_t locatorOffset = eocdOffset - ZIP64_LOCATOR_SIZE;
+        if (!ops.ReadAt(locatorOffset, locator, sizeof(locator), error))
             return false;
         if (ReadLe32(locator) == SIG_ZIP64_LOCATOR) {
-            uint64_t z64Offset = ReadLe64(locator + 8u);
-            if (z64Offset > totalSize || totalSize - z64Offset < ZIP64_EOCD_MIN_SIZE) {
-                SetError(error, "zip: ZIP64 EOCD offset out of bounds");
-                return false;
+            const uint32_t diskWithZ64 = ReadLe32(locator + 4u);
+            const uint64_t z64Offset = ReadLe64(locator + 8u);
+            const uint32_t totalDisks = ReadLe32(locator + 16u);
+            if (diskWithZ64 != 0u || totalDisks != 1u) {
+                if (needZip64) {
+                    SetError(error, "zip: multi-disk ZIP64 archives are not supported");
+                    return false;
+                }
+            } else if (z64Offset > locatorOffset || locatorOffset - z64Offset < ZIP64_EOCD_MIN_SIZE) {
+                if (needZip64) {
+                    SetError(error, "zip: ZIP64 EOCD offset out of bounds");
+                    return false;
+                }
+            } else {
+                uint8_t z64[ZIP64_EOCD_MIN_SIZE];
+                if (!ops.ReadAt(z64Offset, z64, sizeof(z64), error))
+                    return false;
+                const uint64_t z64Size = ReadLe64(z64 + 4u);
+                if (ReadLe32(z64) != SIG_ZIP64_EOCD) {
+                    if (needZip64) {
+                        SetError(error, "zip: invalid ZIP64 EOCD signature");
+                        return false;
+                    }
+                } else if (z64Size < 44u || z64Size > locatorOffset - z64Offset - 12u) {
+                    if (needZip64) {
+                        SetError(error, "zip: invalid ZIP64 EOCD record size");
+                        return false;
+                    }
+                } else {
+                    diskNumber = ReadLe32(z64 + 16u);
+                    cdStartDisk = ReadLe32(z64 + 20u);
+                    entriesOnDisk = ReadLe64(z64 + 24u);
+                    totalEntries = ReadLe64(z64 + 32u);
+                    cdSize = ReadLe64(z64 + 40u);
+                    cdOffset = ReadLe64(z64 + 48u);
+                    needZip64 = false;
+                }
             }
-            uint8_t z64[ZIP64_EOCD_MIN_SIZE];
-            if (!ops.ReadAt(z64Offset, z64, sizeof(z64), error))
-                return false;
-            if (ReadLe32(z64) != SIG_ZIP64_EOCD) {
-                SetError(error, "zip: invalid ZIP64 EOCD signature");
-                return false;
-            }
-            diskNumber = ReadLe32(z64 + 16u);
-            cdStartDisk = ReadLe32(z64 + 20u);
-            entriesOnDisk = ReadLe64(z64 + 24u);
-            totalEntries = ReadLe64(z64 + 32u);
-            cdSize = ReadLe64(z64 + 40u);
-            cdOffset = ReadLe64(z64 + 48u);
-            needZip64 = false;
         }
     }
 
@@ -1212,18 +1240,20 @@ Archive &Archive::operator=(Archive &&) noexcept = default;
 bool Archive::OpenFile(const std::string &path, std::string *error)
 {
     Close();
-    FILE *file = std::fopen(path.c_str(), "rb");
+    FILE *file = PathUtil::OpenFileUtf8(path, "rb");
     if (!file) {
         const int err = errno;
         SetError(error, "zip: open " + path + ": " + std::generic_category().message(err));
         return false;
     }
+    errno = 0;
     if (!SeekFile64(file, 0, SEEK_END)) {
         const int err = errno;
         SetError(error, "zip: seek end of " + path + ": " + std::generic_category().message(err));
         std::fclose(file);
         return false;
     }
+    errno = 0;
     int64_t endPos = TellFile64(file);
     if (endPos < 0) {
         const int err = errno;
@@ -1254,8 +1284,16 @@ bool Archive::OpenMemory(const uint8_t *data, size_t size, std::string *error)
         SetError(error, "zip: null memory buffer");
         return false;
     }
+    std::vector<uint8_t> copy;
+    if (size > 0)
+        copy.assign(data, data + size);
+    return OpenMemory(std::move(copy), error);
+}
 
-    auto buffer = std::make_shared<std::vector<uint8_t>>(data, data + size);
+bool Archive::OpenMemory(std::vector<uint8_t> &&data, std::string *error)
+{
+    Close();
+    auto buffer = std::make_shared<std::vector<uint8_t>>(std::move(data));
     MemoryArchiveReaderOps ops(buffer->data(), static_cast<uint64_t>(buffer->size()));
     std::vector<Entry> entries;
     if (!ParseCentralDirectory(ops, &entries, error))
@@ -1333,7 +1371,7 @@ std::unique_ptr<EntryStream> Archive::OpenEntry(size_t index, std::string *error
     uint8_t lfh[LFH_MIN_SIZE];
     std::unique_ptr<BoundedSource> source;
     if (impl_->isFile) {
-        FILE *file = std::fopen(impl_->sourcePath.c_str(), "rb");
+        FILE *file = PathUtil::OpenFileUtf8(impl_->sourcePath, "rb");
         if (!file) {
             const int err = errno;
             SetError(error, "zip: open " + impl_->sourcePath + ": " +
@@ -1385,28 +1423,51 @@ std::unique_ptr<EntryStream> Archive::OpenEntry(size_t index, std::string *error
     return std::make_unique<DeflateEntryStream>(std::move(source), true, entry.uncompressedSize, entry.crc32);
 }
 
-bool Archive::ReadEntry(size_t index, std::vector<uint8_t> *out, std::string *error) const
+bool Archive::ReadEntry(size_t index, std::vector<uint8_t> *out, std::string *error,
+                        size_t maxOutputBytes, const std::atomic<bool> *cancel) const
 {
     if (!out) {
         SetError(error, "zip: output buffer must be non-null");
         return false;
     }
     out->clear();
+    if (cancel && cancel->load(std::memory_order_relaxed)) {
+        SetError(error, "operation cancelled");
+        return false;
+    }
     std::unique_ptr<EntryStream> stream = OpenEntry(index, error);
     if (!stream)
         return false;
 
     const Entry &entry = impl_->entries[index];
+    if (entry.uncompressedSize > static_cast<uint64_t>(maxOutputBytes)) {
+        SetError(error, "zip: entry \"" + entry.name + "\" exceeds maximum allowed size (" +
+                            std::to_string(maxOutputBytes) + " bytes)");
+        return false;
+    }
     if (entry.uncompressedSize <= 64u * 1024u * 1024u)
         out->reserve(static_cast<size_t>(entry.uncompressedSize));
 
     std::vector<uint8_t> chunk(64u * 1024u);
     for (;;) {
-        size_t got = 0;
-        if (!stream->Read(chunk.data(), chunk.size(), &got, error))
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            out->clear();
+            SetError(error, "operation cancelled");
             return false;
+        }
+        size_t got = 0;
+        if (!stream->Read(chunk.data(), chunk.size(), &got, error)) {
+            out->clear();
+            return false;
+        }
         if (got == 0)
             break;
+        if (got > maxOutputBytes - out->size()) {
+            out->clear();
+            SetError(error, "zip: entry \"" + entry.name + "\" exceeds maximum allowed size (" +
+                                std::to_string(maxOutputBytes) + " bytes)");
+            return false;
+        }
         out->insert(out->end(), chunk.data(), chunk.data() + got);
     }
     return true;
@@ -1426,7 +1487,8 @@ uint32_t ComputeCrc32(const uint8_t *data, size_t size)
     return UpdateCrc32(0u, data, size);
 }
 
-bool InflateRaw(const uint8_t *src, size_t srcSize, std::vector<uint8_t> *dst, std::string *error)
+bool InflateRaw(const uint8_t *src, size_t srcSize, std::vector<uint8_t> *dst, std::string *error,
+                size_t maxOutputBytes, const std::atomic<bool> *cancel)
 {
     if (!dst) {
         SetError(error, "zip: destination buffer must be non-null");
@@ -1442,11 +1504,24 @@ bool InflateRaw(const uint8_t *src, size_t srcSize, std::vector<uint8_t> *dst, s
     DeflateEntryStream stream(std::move(source), false, 0, 0);
     std::vector<uint8_t> chunk(32u * 1024u);
     for (;;) {
-        size_t got = 0;
-        if (!stream.Read(chunk.data(), chunk.size(), &got, error))
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            dst->clear();
+            SetError(error, "operation cancelled");
             return false;
+        }
+        size_t got = 0;
+        if (!stream.Read(chunk.data(), chunk.size(), &got, error)) {
+            dst->clear();
+            return false;
+        }
         if (got == 0)
             break;
+        if (got > maxOutputBytes - dst->size()) {
+            dst->clear();
+            SetError(error, "zip: inflated output exceeds maximum allowed size (" +
+                                std::to_string(maxOutputBytes) + " bytes)");
+            return false;
+        }
         dst->insert(dst->end(), chunk.data(), chunk.data() + got);
     }
     return true;

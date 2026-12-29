@@ -1538,6 +1538,11 @@ bool IsKPrefixToken(const uint8_t *data, size_t len)
     return len == 3 && data[0] == '~' && (data[1] == 'k' || data[1] == 'K') && data[2] == '~';
 }
 
+bool IsLowerKPrefixToken(const uint8_t *data, size_t len)
+{
+    return len == 3 && data[0] == '~' && data[1] == 'k' && data[2] == '~';
+}
+
 }  // namespace
 
 const std::vector<std::string> &SupportedGxtLanguages()
@@ -1895,8 +1900,12 @@ bool WriteGxt(const GxtArchive &archive, std::vector<uint8_t> *out, std::string 
     }
 
     std::vector<uint8_t> header = archive.header;
-    if (header.empty())
+    if (header.empty()) {
         header.assign(kDefaultGxtHeader, kDefaultGxtHeader + 4);
+    } else if (header.size() != 4) {
+        SetError(err, "invalid GXT header size " + std::to_string(header.size()));
+        return false;
+    }
 
     size_t tablChunkSize = 8 + 12 * ordered.size();
     size_t baseOffset = header.size() + tablChunkSize;
@@ -1905,12 +1914,17 @@ bool WriteGxt(const GxtArchive &archive, std::vector<uint8_t> *out, std::string 
     std::vector<uint8_t> tablEntries;
     tablEntries.reserve(12 * ordered.size());
 
+    constexpr uint64_t kMaxU32 = 0xFFFFFFFFULL;
     for (const GxtTable *table : ordered) {
         size_t pad = (4u - (body.size() & 3u)) & 3u;
         for (size_t i = 0; i < pad; i++)
             body.push_back(0);
 
-        size_t tableOffset = baseOffset + body.size();
+        const uint64_t tableOffset = static_cast<uint64_t>(baseOffset) + static_cast<uint64_t>(body.size());
+        if (tableOffset > kMaxU32) {
+            SetError(err, "GXT table offset exceeds 32-bit range for table '" + table->name + "'");
+            return false;
+        }
         uint8_t rawName[8] = {};
         std::memcpy(rawName, table->name.data(), table->name.size());
         tablEntries.insert(tablEntries.end(), rawName, rawName + 8);
@@ -1919,6 +1933,10 @@ bool WriteGxt(const GxtArchive &archive, std::vector<uint8_t> *out, std::string 
         if (table->name != "MAIN")
             body.insert(body.end(), rawName, rawName + 8);
 
+        if (static_cast<uint64_t>(table->entries.size()) > kMaxU32 / 8u) {
+            SetError(err, "GXT TKEY chunk exceeds 32-bit size for table '" + table->name + "'");
+            return false;
+        }
         std::vector<uint8_t> tkey;
         std::vector<uint8_t> tdat;
         tkey.reserve(table->entries.size() * 8);
@@ -1929,12 +1947,21 @@ bool WriteGxt(const GxtArchive &archive, std::vector<uint8_t> *out, std::string 
                 SetError(err, "embedded NUL byte in " + table->name + ":" + Hex32(keyCrc));
                 return false;
             }
+            if (static_cast<uint64_t>(tdat.size()) > kMaxU32 ||
+                static_cast<uint64_t>(value.size()) >= kMaxU32 - static_cast<uint64_t>(tdat.size())) {
+                SetError(err, "GXT TDAT chunk exceeds 32-bit size for table '" + table->name + "'");
+                return false;
+            }
             WriteLe32(tkey, static_cast<uint32_t>(tdat.size()));
             WriteLe32(tkey, keyCrc);
             tdat.insert(tdat.end(), value.begin(), value.end());
             tdat.push_back(0);
         }
 
+        if (static_cast<uint64_t>(tkey.size()) > kMaxU32 || static_cast<uint64_t>(tdat.size()) > kMaxU32) {
+            SetError(err, "GXT chunk size exceeds 32-bit range for table '" + table->name + "'");
+            return false;
+        }
         const char tkeyTag[4] = {'T', 'K', 'E', 'Y'};
         body.insert(body.end(), tkeyTag, tkeyTag + 4);
         WriteLe32(body, static_cast<uint32_t>(tkey.size()));
@@ -1976,7 +2003,7 @@ std::vector<std::string> FindPs2ButtonTokens(const uint8_t *data, size_t size)
         size_t tokLen = closePos - pos + 1;
         size_t matchEnd = closePos + 1;
 
-        if (IsKPrefixToken(data + pos, tokLen)) {
+        if (IsLowerKPrefixToken(data + pos, tokLen)) {
             std::string action;
             size_t followEnd = 0;
             if (MatchActionFollow(data, size, matchEnd, &action, &followEnd) &&
@@ -2076,7 +2103,15 @@ std::vector<uint8_t> RemapPs2Tokens(const std::string &tableName,
             size_t followEnd = 0;
             if (MatchActionFollow(data, size, matchEnd, &action, &followEnd) &&
                 IsValidControllerAction(action)) {
-                out.insert(out.end(), data + tildePos, data + followEnd);
+                if (data[tildePos + 1] == 'K') {
+                    const uint8_t lowerK[3] = {'~', 'k', '~'};
+                    out.insert(out.end(), lowerK, lowerK + 3);
+                    out.insert(out.end(), data + matchEnd, data + followEnd);
+                    if (replacements != nullptr)
+                        replacements->emplace_back("~K~", action);
+                } else {
+                    out.insert(out.end(), data + tildePos, data + followEnd);
+                }
                 pos = followEnd;
                 continue;
             }
